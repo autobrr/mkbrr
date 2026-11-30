@@ -4,7 +4,9 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"strings"
 
 	"github.com/blang/semver"
 	"github.com/creativeprojects/go-selfupdate"
@@ -34,7 +36,12 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("could not parse version: %w", err)
 	}
 
-	latest, found, err := selfupdate.DetectLatest(cmd.Context(), selfupdate.ParseSlug("autobrr/mkbrr"))
+	updater, err := newCLIUpdater(selfupdate.Config{})
+	if err != nil {
+		return fmt.Errorf("could not set up updater: %w", err)
+	}
+
+	latest, found, err := updater.DetectLatest(cmd.Context(), selfupdate.ParseSlug("autobrr/mkbrr"))
 	if err != nil {
 		return fmt.Errorf("error occurred while detecting version: %w", err)
 	}
@@ -58,4 +65,46 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Successfully updated to version: %s\n", latest.Version())
 	return nil
+}
+
+func newCLIUpdater(cfg selfupdate.Config) (*selfupdate.Updater, error) {
+	if cfg.Source == nil {
+		source, err := selfupdate.NewGitHubSource(selfupdate.GitHubConfig{})
+		if err != nil {
+			return nil, err
+		}
+		cfg.Source = source
+	}
+	cfg.Source = cliReleaseSource{cfg.Source}
+	return selfupdate.NewUpdater(cfg)
+}
+
+type cliReleaseSource struct {
+	selfupdate.Source
+}
+
+func (s cliReleaseSource) ListReleases(ctx context.Context, repository selfupdate.Repository) ([]selfupdate.SourceRelease, error) {
+	releases, err := s.Source.ListReleases(ctx, repository)
+	if err != nil {
+		return nil, err
+	}
+	cliReleases := make([]selfupdate.SourceRelease, len(releases))
+	for i, release := range releases {
+		cliReleases[i] = cliRelease{release}
+	}
+	return cliReleases, nil
+}
+
+type cliRelease struct {
+	selfupdate.SourceRelease
+}
+
+func (r cliRelease) GetAssets() []selfupdate.SourceAsset {
+	var assets []selfupdate.SourceAsset
+	for _, asset := range r.SourceRelease.GetAssets() {
+		if strings.HasPrefix(asset.GetName(), "mkbrr_") {
+			assets = append(assets, asset)
+		}
+	}
+	return assets
 }

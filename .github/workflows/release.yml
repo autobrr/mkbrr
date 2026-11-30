@@ -135,26 +135,26 @@ jobs:
         if: matrix.build.os == 'macos-latest'
         run: |
           cd build/bin
-          zip -r mkbrr-gui_${{ steps.version.outputs.version }}_${{ matrix.build.archive-suffix }}.zip mkbrr-gui.app
+          zip -r mkbrr-gui_${{ matrix.build.archive-suffix }}_${{ steps.version.outputs.version }}.zip mkbrr-gui.app
 
       - name: Archive Windows exe
         if: matrix.build.os == 'windows-latest'
         shell: pwsh
         run: |
           cd build/bin
-          Compress-Archive -Path mkbrr-gui.exe -DestinationPath mkbrr-gui_${{ steps.version.outputs.version }}_${{ matrix.build.archive-suffix }}.zip
+          Compress-Archive -Path mkbrr-gui.exe -DestinationPath mkbrr-gui_${{ matrix.build.archive-suffix }}_${{ steps.version.outputs.version }}.zip
 
       - name: Archive Linux binary
         if: matrix.build.os == 'ubuntu-latest'
         run: |
           cd build/bin
-          tar -czvf mkbrr-gui_${{ steps.version.outputs.version }}_${{ matrix.build.archive-suffix }}.tar.gz mkbrr-gui
+          tar -czvf mkbrr-gui_${{ matrix.build.archive-suffix }}_${{ steps.version.outputs.version }}.tar.gz mkbrr-gui
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: wails-gui-${{ matrix.build.os }}
-          path: gui/build/bin/mkbrr-gui_${{ steps.version.outputs.version }}_${{ matrix.build.archive-suffix }}.${{ matrix.build.archive-ext }}
+          path: gui/build/bin/mkbrr-gui_${{ matrix.build.archive-suffix }}_${{ steps.version.outputs.version }}.${{ matrix.build.archive-ext }}
 
   pgo:
     name: Generate PGO Profile
