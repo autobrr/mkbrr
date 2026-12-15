@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -416,5 +417,5 @@ func normalizeModifyPath(path string) string {
 	if err != nil {
 		abs = filepath.Clean(path)
 	}
-	return filepath.Join(resolveExistingDir(filepath.Dir(abs)), filepath.Base(abs))
+	return strings.ToLower(pathKey(filepath.Join(resolveExistingDir(filepath.Dir(abs)), filepath.Base(abs))))
 }
