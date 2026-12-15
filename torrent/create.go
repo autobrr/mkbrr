@@ -444,11 +444,7 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 		} else if resolvedInfo == nil {
 			info, err := d.Info()
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				fmt.Fprintf(os.Stderr, "Warning: could not lstat %q: %v\n", currentPath, err)
-				return nil
+				return err
 			}
 			resolvedInfo = info
 		}

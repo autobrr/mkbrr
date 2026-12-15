@@ -129,17 +129,18 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 		return result, result.Error
 	}
 
-	return modifyLoadedTorrent(path, mi, opts, resolveModify(opts, presetOpts), nil, nil)
+	return modifyLoadedTorrent(path, mi, opts, resolveModify(opts, presetOpts))
 }
 
-func modifyLoadedTorrent(
-	path string,
-	mi *metainfo.MetaInfo,
-	opts ModifyOptions,
-	resolution ModifyResolution,
-	ensureOutputDir func(string) error,
-	lockPath func(string) func(),
-) (*Result, error) {
+type preparedModify struct {
+	result    *Result
+	mi        *metainfo.MetaInfo
+	outPath   string
+	outputDir string
+	needsSave bool
+}
+
+func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution ModifyResolution) preparedModify {
 	result := &Result{
 		Path: path,
 	}
@@ -148,7 +149,7 @@ func modifyLoadedTorrent(
 	info, err := mi.UnmarshalInfo()
 	if err != nil {
 		result.Error = fmt.Errorf("could not unmarshal info: %w", err)
-		return result, result.Error
+		return preparedModify{result: result}
 	}
 	originalMetaInfoName := info.Name
 
@@ -161,7 +162,7 @@ func modifyLoadedTorrent(
 	wasModified, err := applyMetadata(mi, spec)
 	if err != nil {
 		result.Error = err
-		return result, result.Error
+		return preparedModify{result: result}
 	}
 	if spec.CreationDate.action == keepField && (wasModified || resolution.wantsDate() && mi.CreationDate == 0) {
 		mi.CreationDate = time.Now().Unix()
@@ -169,12 +170,12 @@ func modifyLoadedTorrent(
 	}
 
 	if !wasModified {
-		return result, nil
+		return preparedModify{result: result}
 	}
 
 	if opts.DryRun {
 		result.WasModified = true
-		return result, nil
+		return preparedModify{result: result}
 	}
 
 	metaInfoName := cmp.Or(opts.Name, originalMetaInfoName)
@@ -193,51 +194,50 @@ func modifyLoadedTorrent(
 	outPath := preset.GenerateOutputPath(basePath, outputDir, opts.PresetName, opts.OutputPattern, trackerForOutput, metaInfoName, resolution.SkipPrefix.Value)
 	result.OutputPath = outPath
 
-	if outputDir != "" {
+	return preparedModify{
+		result:    result,
+		mi:        mi,
+		outPath:   outPath,
+		outputDir: outputDir,
+		needsSave: true,
+	}
+}
+
+func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) error {
+	if p.outputDir != "" {
+		var err error
 		if ensureOutputDir != nil {
-			err = ensureOutputDir(outputDir)
+			err = ensureOutputDir(p.outputDir)
 		} else {
-			err = os.MkdirAll(outputDir, 0o755)
+			err = os.MkdirAll(p.outputDir, 0o755)
 		}
 		if err != nil {
-			result.Error = fmt.Errorf("could not create output directory: %w", err)
-			return result, result.Error
+			p.result.Error = fmt.Errorf("could not create output directory: %w", err)
+			return p.result.Error
 		}
 	}
 
-	if lockPath != nil {
-		unlock := lockPath(filepath.Clean(outPath))
-		defer unlock()
+	if err := writeTorrentOutput(p.outPath, 0o666, true, p.mi.Write); err != nil {
+		p.result.Error = err
+		return err
 	}
 
-	if err := writeTorrentOutput(outPath, 0o666, true, mi.Write); err != nil {
-		result.Error = err
-		return result, result.Error
-	}
-
-	result.WasModified = true
-	return result, nil
+	p.result.WasModified = true
+	return nil
 }
 
-type pathLocker struct {
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
-}
-
-func (l *pathLocker) lock(path string) func() {
-	l.mu.Lock()
-	if l.locks == nil {
-		l.locks = make(map[string]*sync.Mutex)
+func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution ModifyResolution) (*Result, error) {
+	p := prepareModifyLoadedTorrent(path, mi, opts, resolution)
+	if p.result.Error != nil {
+		return p.result, p.result.Error
 	}
-	pm, ok := l.locks[path]
-	if !ok {
-		pm = &sync.Mutex{}
-		l.locks[path] = pm
+	if !p.needsSave {
+		return p.result, nil
 	}
-	l.mu.Unlock()
-
-	pm.Lock()
-	return pm.Unlock
+	if err := savePreparedModify(p, nil); err != nil {
+		return p.result, err
+	}
+	return p.result, nil
 }
 
 // ProcessTorrents modifies multiple torrent files according to the given options.
@@ -258,7 +258,7 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 	}
 	resolution := resolveModify(opts, presetOpts)
 
-	modifyOne := func(path string, ensureOutputDir func(string) error, lockPath func(string) func()) *Result {
+	modifySequential := func(path string, ensureOutputDir func(string) error) *Result {
 		mi, err := metainfo.LoadFromFile(path)
 		if err != nil {
 			return &Result{
@@ -266,15 +266,15 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 				Error: fmt.Errorf("could not load torrent: %w", err),
 			}
 		}
-		result, err := modifyLoadedTorrent(path, mi, opts, resolution, ensureOutputDir, lockPath)
-		if err != nil {
-			result.Error = err
+		p := prepareModifyLoadedTorrent(path, mi, opts, resolution)
+		if p.result.Error == nil && p.needsSave {
+			_ = savePreparedModify(p, ensureOutputDir)
 		}
-		return result
+		return p.result
 	}
 
 	if len(paths) == 1 {
-		return []*Result{modifyOne(paths[0], nil, nil)}, nil
+		return []*Result{modifySequential(paths[0], nil)}, nil
 	}
 
 	var (
@@ -288,24 +288,99 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		return mkdirErr
 	}
 
-	var locks pathLocker
-	results := make([]*Result, len(paths))
+	prepared := make([]preparedModify, len(paths))
 	workers := min(len(paths), max(1, defaultWorkerCount(true)))
-	var nextIdx atomic.Int64
+	var nextPrepare atomic.Int64
 
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
 			for {
-				idx := int(nextIdx.Add(1) - 1)
+				idx := int(nextPrepare.Add(1) - 1)
 				if idx >= len(paths) {
 					return
 				}
-				results[idx] = modifyOne(paths[idx], ensureOutputDir, locks.lock)
+				path := paths[idx]
+				mi, err := metainfo.LoadFromFile(path)
+				if err != nil {
+					prepared[idx] = preparedModify{
+						result: &Result{
+							Path:  path,
+							Error: fmt.Errorf("could not load torrent: %w", err),
+						},
+					}
+					continue
+				}
+				prepared[idx] = prepareModifyLoadedTorrent(path, mi, opts, resolution)
+			}
+		})
+	}
+	wg.Wait()
+
+	// Fall back to sequential execution when an earlier output overwrites a later input path.
+	lastInputIndex := make(map[string]int, len(paths))
+	for i, path := range paths {
+		lastInputIndex[normalizeModifyPath(path)] = i
+	}
+	for i, p := range prepared {
+		if !p.needsSave {
+			continue
+		}
+		if lastIdx, ok := lastInputIndex[normalizeModifyPath(p.outPath)]; ok && lastIdx > i {
+			results := make([]*Result, len(paths))
+			for j, path := range paths {
+				results[j] = modifySequential(path, ensureOutputDir)
+			}
+			return results, nil
+		}
+	}
+
+	// Group writes by destination so colliding outputs stay in input order while distinct outputs run concurrently.
+	results := make([]*Result, len(paths))
+	groupIndexByDest := make(map[string]int, len(paths))
+	writeGroups := make([][]preparedModify, 0, len(paths))
+	for i, p := range prepared {
+		results[i] = p.result
+		if !p.needsSave {
+			continue
+		}
+		dest := normalizeModifyPath(p.outPath)
+		groupIdx, exists := groupIndexByDest[dest]
+		if !exists {
+			groupIdx = len(writeGroups)
+			groupIndexByDest[dest] = groupIdx
+			writeGroups = append(writeGroups, nil)
+		}
+		writeGroups[groupIdx] = append(writeGroups[groupIdx], p)
+	}
+
+	if len(writeGroups) == 0 {
+		return results, nil
+	}
+
+	writeWorkers := min(len(writeGroups), workers)
+	var nextGroup atomic.Int64
+	for range writeWorkers {
+		wg.Go(func() {
+			for {
+				idx := int(nextGroup.Add(1) - 1)
+				if idx >= len(writeGroups) {
+					return
+				}
+				for _, p := range writeGroups[idx] {
+					_ = savePreparedModify(p, ensureOutputDir)
+				}
 			}
 		})
 	}
 	wg.Wait()
 
 	return results, nil
+}
+
+func normalizeModifyPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return filepath.Clean(path)
 }

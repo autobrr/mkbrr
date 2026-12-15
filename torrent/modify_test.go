@@ -1294,32 +1294,74 @@ presets:
 		}
 	})
 
-	t.Run("serializes concurrent writes to the same output path", func(t *testing.T) {
-		in := makeTorrent("shared-target")
+	t.Run("preserves input order for distinct inputs targeting the same output path", func(t *testing.T) {
 		sameOutDir := filepath.Join(dir, "same-out")
 		paths := make([]string, 8)
 		for i := range paths {
-			paths[i] = in
+			paths[i] = makeTorrent(fmt.Sprintf("colliding-%02d", i))
 		}
 
-		results, err := ProcessTorrents(paths, ModifyOptions{
+		for range 10 {
+			results, err := ProcessTorrents(paths, ModifyOptions{
+				ModifySettings: ModifySettings{
+					TrackerURLs:   []string{"https://shared.example/announce"},
+					OutputDir:     sameOutDir,
+					OutputPattern: "combined",
+				},
+				Version: "test",
+			})
+			require.NoError(t, err)
+			require.Len(t, results, len(paths))
+			for _, res := range results {
+				require.NoError(t, res.Error)
+				assert.True(t, res.WasModified)
+				assert.Equal(t, filepath.Join(sameOutDir, "combined.torrent"), res.OutputPath)
+			}
+			loaded, err := LoadFromFile(filepath.Join(sameOutDir, "combined.torrent"))
+			require.NoError(t, err)
+			info, err := loaded.UnmarshalInfo()
+			require.NoError(t, err)
+			assert.Equal(t, "colliding-07", info.Name)
+			assert.Equal(t, "https://shared.example/announce", loaded.Announce)
+		}
+	})
+
+	t.Run("preserves sequential semantics for duplicate in-place inputs", func(t *testing.T) {
+		inPlaceDir := filepath.Join(dir, "inplace")
+		require.NoError(t, os.MkdirAll(inPlaceDir, 0o755))
+
+		info := metainfo.Info{
+			Name:        "inplace-item",
+			PieceLength: 1 << 16,
+			Length:      1 << 16,
+			Pieces:      make([]byte, 20),
+		}
+		infoBytes, err := bencode.Marshal(info)
+		require.NoError(t, err)
+		mi := metainfo.MetaInfo{
+			Announce:  "https://old.example/announce",
+			InfoBytes: infoBytes,
+		}
+		in := filepath.Join(inPlaceDir, "inplace-item.torrent")
+		f, err := os.Create(in)
+		require.NoError(t, err)
+		require.NoError(t, mi.Write(f))
+		require.NoError(t, f.Close())
+
+		results, err := ProcessTorrents([]string{in, in}, ModifyOptions{
 			ModifySettings: ModifySettings{
-				TrackerURLs:   []string{"https://shared.example/announce"},
-				OutputDir:     sameOutDir,
-				OutputPattern: "combined",
+				TrackerURLs: []string{"https://updated.example/announce"},
+				OutputDir:   inPlaceDir,
+				SkipPrefix:  true,
 			},
 			Version: "test",
 		})
 		require.NoError(t, err)
-		require.Len(t, results, len(paths))
-		for _, res := range results {
-			require.NoError(t, res.Error)
-			assert.True(t, res.WasModified)
-			assert.Equal(t, filepath.Join(sameOutDir, "combined.torrent"), res.OutputPath)
-		}
-		loaded, err := LoadFromFile(filepath.Join(sameOutDir, "combined.torrent"))
-		require.NoError(t, err)
-		assert.Equal(t, "https://shared.example/announce", loaded.Announce)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
 	})
 
 	t.Run("fails upfront on missing preset", func(t *testing.T) {
