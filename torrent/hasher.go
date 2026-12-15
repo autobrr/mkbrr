@@ -122,9 +122,35 @@ func (h *pieceHasher) hashPiecesContext(ctx context.Context, numWorkers int) err
 		return nil
 	}
 
-	// initialize buffer pool
+	var completedPieces uint64
+	var toHash []int
+	if len(h.reusablePieces) > 0 {
+		toHash = make([]int, 0, max(0, h.numPieces-len(h.reusablePieces)))
+		for pieceIndex := range h.numPieces {
+			if piece, ok := h.reusablePieces[pieceIndex]; ok {
+				if len(piece) != sha1.Size {
+					return fmt.Errorf("invalid reused hash for piece %d: got %d bytes, want %d", pieceIndex, len(piece), sha1.Size)
+				}
+				copy(h.pieces[pieceIndex], piece)
+				completedPieces++
+				continue
+			}
+			toHash = append(toHash, pieceIndex)
+		}
+		if len(toHash) == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			h.display.ShowFiles(h.files, numWorkers)
+			h.display.ShowProgress(h.numPieces)
+			h.display.FinishProgress()
+			return ctx.Err()
+		}
+		numWorkers = min(numWorkers, len(toHash))
+	}
+
 	h.bufferPool = &sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			buf := make([]byte, h.readSize)
 			return &buf
 		},
@@ -135,28 +161,36 @@ func (h *pieceHasher) hashPiecesContext(ctx context.Context, numWorkers int) err
 
 	h.display.ShowFiles(h.files, numWorkers)
 
-	var completedPieces uint64
-	piecesPerWorker := (h.numPieces + numWorkers - 1) / numWorkers
 	errorsCh := make(chan error, numWorkers)
 
 	h.display.ShowProgress(h.numPieces)
 
-	// spawn worker goroutines to process piece ranges in parallel
 	var wg sync.WaitGroup
-	for i := 0; i < numWorkers; i++ {
-		start := i * piecesPerWorker
-		end := start + piecesPerWorker
-		if end > h.numPieces {
-			end = h.numPieces
+	totalWork := h.numPieces
+	if toHash != nil {
+		totalWork = len(toHash)
+	}
+	baseCount := totalWork / numWorkers
+	remainder := totalWork % numWorkers
+	offset := 0
+	for i := range numWorkers {
+		count := baseCount
+		if i < remainder {
+			count++
 		}
+		start := offset
+		end := start + count
+		offset = end
 
-		wg.Add(1)
-		go func(startPiece, endPiece int) {
-			defer wg.Done()
-			if err := h.hashPieceRange(ctx, startPiece, endPiece, &completedPieces); err != nil {
+		var workerPieces []int
+		if toHash != nil {
+			workerPieces = toHash[start:end]
+		}
+		wg.Go(func() {
+			if err := h.hashPieceWork(ctx, start, end, workerPieces, &completedPieces); err != nil {
 				errorsCh <- err
 			}
-		}(start, end)
+		})
 	}
 
 	// monitor and update progress bar in separate goroutine
@@ -207,19 +241,7 @@ func (h *pieceHasher) hashPiecesContext(ctx context.Context, numWorkers int) err
 	return ctx.Err()
 }
 
-// hashPieceRange processes and hashes a specific range of pieces assigned to a worker.
-// It handles:
-// - reading from multiple files that may span piece boundaries
-// - maintaining file positions and readers
-// - calculating SHA1 hashes for each piece
-// - updating progress through the completedPieces counter
-// Parameters:
-//
-//	startPiece: first piece index to process
-//	endPiece: last piece index to process (exclusive)
-//	completedPieces: atomic counter for progress tracking
-func (h *pieceHasher) hashPieceRange(ctx context.Context, startPiece, endPiece int, completedPieces *uint64) error {
-	// reuse buffer from pool to minimize allocations
+func (h *pieceHasher) hashPieceWork(ctx context.Context, startPiece, endPiece int, pieces []int, completedPieces *uint64) error {
 	bufp := h.bufferPool.Get().(*[]byte)
 	defer h.bufferPool.Put(bufp)
 	buf := *bufp
@@ -235,14 +257,15 @@ func (h *pieceHasher) hashPieceRange(ctx context.Context, startPiece, endPiece i
 		}
 	}()
 
-	for pieceIndex := startPiece; pieceIndex < endPiece; pieceIndex++ {
-		if piece, ok := h.reusablePieces[pieceIndex]; ok {
-			if len(piece) != sha1.Size {
-				return fmt.Errorf("invalid reused hash for piece %d: got %d bytes, want %d", pieceIndex, len(piece), sha1.Size)
-			}
-			copy(h.pieces[pieceIndex], piece)
-			atomic.AddUint64(completedPieces, 1)
-			continue
+	count := endPiece - startPiece
+	if pieces != nil {
+		count = len(pieces)
+	}
+
+	for i := range count {
+		pieceIndex := startPiece + i
+		if pieces != nil {
+			pieceIndex = pieces[i]
 		}
 
 		pieceOffset := int64(pieceIndex) * h.pieceLen

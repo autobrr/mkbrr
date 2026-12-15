@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -351,9 +352,11 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 		matchBasePath = filepath.Dir(walkPath)
 	}
 
-	err = filepath.Walk(walkPath, func(currentPath string, walkInfo os.FileInfo, walkErr error) error {
+	matcher := newIgnoreMatcher(opts.ExcludePatterns, opts.IncludePatterns)
+
+	err = filepath.WalkDir(walkPath, func(currentPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if currentPath != walkPath && isOwnTempTorrentFile(currentPath, walkInfo) {
+			if currentPath != walkPath && isOwnTempTorrentEntry(currentPath, d) {
 				return nil
 			}
 			return walkErr
@@ -362,62 +365,20 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 			return err
 		}
 
-		lstatInfo, err := lstatWalkEntry(currentPath)
-		if err != nil {
-			if isOwnTempTorrentFile(currentPath, walkInfo) {
-				return nil
-			}
-			if errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			fmt.Fprintf(os.Stderr, "Warning: could not lstat %q: %v\n", currentPath, err)
-			return nil
-		}
-
-		resolvedPath := currentPath
-		resolvedInfo := lstatInfo
-
-		// check if it's a symlink
-		if lstatInfo.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err := os.Readlink(currentPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not readlink %q: %v\n", currentPath, err)
-				return nil
-			}
-			// if link is relative, resolve it based on the link's directory
-			if !filepath.IsAbs(linkTarget) {
-				linkTarget = filepath.Join(filepath.Dir(currentPath), linkTarget)
-			}
-			resolvedPath = filepath.Clean(linkTarget)
-
-			// stat target
-			statInfo, err := os.Stat(resolvedPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not stat symlink target %q for link %q: %v\n", resolvedPath, currentPath, err)
-				return nil // skip broken link or inaccessible target
-			}
-			resolvedInfo = statInfo
-		}
-
-		// Compute relative path from torrent root for glob matching
 		relPath, err := filepath.Rel(matchBasePath, currentPath)
 		if err != nil {
 			return fmt.Errorf("error calculating relative path for %q: %w", currentPath, err)
 		}
-		// Handle the root directory case
 		if relPath == "." {
 			relPath = ""
 		}
 
-		if resolvedInfo.IsDir() {
-			// Check hardcoded directory ignores (safety net)
-			if shouldIgnoreDir(currentPath) || shouldIgnoreDir(resolvedPath) {
+		if d.IsDir() {
+			if shouldIgnoreDir(currentPath) {
 				return filepath.SkipDir
 			}
-
-			// Check user-defined exclude/include patterns for directories
 			if relPath != "" {
-				shouldSkip, err := shouldIgnoreEntry(relPath, true, opts.ExcludePatterns, opts.IncludePatterns)
+				shouldSkip, err := matcher.shouldIgnore(relPath, true)
 				if err != nil {
 					return fmt.Errorf("error processing directory patterns for %q: %w", currentPath, err)
 				}
@@ -425,15 +386,46 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 					return filepath.SkipDir
 				}
 			}
-
 			if baseDir == "" && currentPath == walkPath {
 				baseDir = currentPath
 			}
 			return nil
 		}
 
-		// it's a file (or a link pointing to one)
-		shouldIgnore, err := shouldIgnoreEntry(relPath, false, opts.ExcludePatterns, opts.IncludePatterns)
+		resolvedPath := currentPath
+		var resolvedInfo os.FileInfo
+
+		if d.Type()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(currentPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not readlink %q: %v\n", currentPath, err)
+				return nil
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(currentPath), linkTarget)
+			}
+			resolvedPath = filepath.Clean(linkTarget)
+
+			statInfo, err := os.Stat(resolvedPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not stat symlink target %q for link %q: %v\n", resolvedPath, currentPath, err)
+				return nil
+			}
+			if statInfo.IsDir() {
+				if shouldIgnoreDir(currentPath) || shouldIgnoreDir(resolvedPath) {
+					return nil
+				}
+				if relPath != "" {
+					if _, err := matcher.shouldIgnore(relPath, true); err != nil {
+						return fmt.Errorf("error processing directory patterns for %q: %w", currentPath, err)
+					}
+				}
+				return nil
+			}
+			resolvedInfo = statInfo
+		}
+
+		shouldIgnore, err := matcher.shouldIgnore(relPath, false)
 		if err != nil {
 			return fmt.Errorf("error processing file patterns for %q: %w", currentPath, err)
 		}
@@ -441,10 +433,24 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 			return nil
 		}
 
-		if isKnownTempTorrentFilename(filepath.Base(currentPath)) {
-			if _, err := lstatWalkEntry(currentPath); err != nil {
+		if isKnownTempTorrentFilename(d.Name()) {
+			info, err := lstatWalkEntry(currentPath)
+			if err != nil {
 				return nil
 			}
+			if resolvedInfo == nil {
+				resolvedInfo = info
+			}
+		} else if resolvedInfo == nil {
+			info, err := d.Info()
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "Warning: could not lstat %q: %v\n", currentPath, err)
+				return nil
+			}
+			resolvedInfo = info
 		}
 
 		fileSize := resolvedInfo.Size()
@@ -777,10 +783,11 @@ const (
 )
 
 var activeTempTorrents = struct {
-	mu    sync.Mutex
-	count atomic.Int32
-	names map[string]int
-	known map[string]struct{}
+	mu         sync.Mutex
+	count      atomic.Int32
+	knownCount atomic.Int32
+	names      map[string]int
+	known      map[string]struct{}
 }{}
 
 func registerActiveTempTorrent(base string) func() {
@@ -791,7 +798,10 @@ func registerActiveTempTorrent(base string) func() {
 		activeTempTorrents.known = make(map[string]struct{})
 	}
 	activeTempTorrents.names[key]++
-	activeTempTorrents.known[key] = struct{}{}
+	if _, existed := activeTempTorrents.known[key]; !existed {
+		activeTempTorrents.known[key] = struct{}{}
+		activeTempTorrents.knownCount.Add(1)
+	}
 	activeTempTorrents.count.Add(1)
 	activeTempTorrents.mu.Unlock()
 
@@ -810,7 +820,16 @@ func registerActiveTempTorrent(base string) func() {
 	}
 }
 
+func hasTempTorrentAffixes(base string) bool {
+	return len(base) > len(tempTorrentFilePrefix)+len(tempTorrentFileSuffix) &&
+		strings.EqualFold(base[:len(tempTorrentFilePrefix)], tempTorrentFilePrefix) &&
+		strings.EqualFold(base[len(base)-len(tempTorrentFileSuffix):], tempTorrentFileSuffix)
+}
+
 func isKnownTempTorrentFilename(base string) bool {
+	if activeTempTorrents.knownCount.Load() == 0 || !hasTempTorrentAffixes(base) {
+		return false
+	}
 	key := strings.ToLower(base)
 	activeTempTorrents.mu.Lock()
 	_, ok := activeTempTorrents.known[key]
@@ -818,12 +837,12 @@ func isKnownTempTorrentFilename(base string) bool {
 	return ok
 }
 
-func isOwnTempTorrentFile(path string, info os.FileInfo) bool {
-	return (info == nil || !info.IsDir()) && isKnownTempTorrentFilename(filepath.Base(path))
+func isOwnTempTorrentEntry(path string, d fs.DirEntry) bool {
+	return (d == nil || !d.IsDir()) && isKnownTempTorrentFilename(filepath.Base(path))
 }
 
 func isActiveTempTorrentFilename(base string) bool {
-	if activeTempTorrents.count.Load() == 0 {
+	if activeTempTorrents.count.Load() == 0 || !hasTempTorrentAffixes(base) {
 		return false
 	}
 	key := strings.ToLower(base)

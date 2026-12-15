@@ -1436,9 +1436,7 @@ func TestPrepareCreateContextSkipsOwnTempFileThatFailsLateStat(t *testing.T) {
 	lstatWalkEntry = func(name string) (os.FileInfo, error) {
 		if filepath.Base(name) == tempName {
 			tempStats++
-			if tempStats > 1 {
-				return nil, &os.PathError{Op: "CreateFile", Path: name, Err: os.ErrPermission}
-			}
+			return nil, &os.PathError{Op: "CreateFile", Path: name, Err: os.ErrPermission}
 		}
 		return os.Lstat(name)
 	}
@@ -1449,6 +1447,7 @@ func TestPrepareCreateContextSkipsOwnTempFileThatFailsLateStat(t *testing.T) {
 		NoDate:    true,
 	}, createTorrentOptions{})
 	require.NoError(t, err)
+	require.Equal(t, 1, tempStats)
 	require.Len(t, prepared.files, 1)
 	require.Equal(t, "movie.bin", filepath.Base(prepared.files[0].path))
 }

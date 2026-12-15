@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/autobrr/go-torrent/metainfo"
@@ -114,7 +117,6 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 		return result, err
 	}
 
-	// load torrent file
 	mi, err := metainfo.LoadFromFile(path)
 	if err != nil {
 		result.Error = fmt.Errorf("could not load torrent: %w", err)
@@ -127,6 +129,21 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 		return result, result.Error
 	}
 
+	return modifyLoadedTorrent(path, mi, opts, resolveModify(opts, presetOpts), nil, nil)
+}
+
+func modifyLoadedTorrent(
+	path string,
+	mi *metainfo.MetaInfo,
+	opts ModifyOptions,
+	resolution ModifyResolution,
+	ensureOutputDir func(string) error,
+	lockPath func(string) func(),
+) (*Result, error) {
+	result := &Result{
+		Path: path,
+	}
+
 	// read the original name before any change, for the output path
 	info, err := mi.UnmarshalInfo()
 	if err != nil {
@@ -135,7 +152,6 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 	}
 	originalMetaInfoName := info.Name
 
-	resolution := resolveModify(opts, presetOpts)
 	spec := resolution.spec()
 	if spec.Trackers.action == removeField {
 		for _, host := range unmatchedHosts(mi, spec.Trackers.value) {
@@ -170,22 +186,28 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 
 	outputDir := resolution.OutputDir.Value
 
-	// generate output path using the preset generating helper
 	var trackerForOutput string
 	if len(opts.TrackerURLs) > 0 {
 		trackerForOutput = opts.TrackerURLs[0]
-	} else {
-		trackerForOutput = ""
 	}
 	outPath := preset.GenerateOutputPath(basePath, outputDir, opts.PresetName, opts.OutputPattern, trackerForOutput, metaInfoName, resolution.SkipPrefix.Value)
 	result.OutputPath = outPath
 
-	// ensure output directory exists if specified
 	if outputDir != "" {
-		if err := os.MkdirAll(outputDir, 0755); err != nil {
+		if ensureOutputDir != nil {
+			err = ensureOutputDir(outputDir)
+		} else {
+			err = os.MkdirAll(outputDir, 0o755)
+		}
+		if err != nil {
 			result.Error = fmt.Errorf("could not create output directory: %w", err)
 			return result, result.Error
 		}
+	}
+
+	if lockPath != nil {
+		unlock := lockPath(filepath.Clean(outPath))
+		defer unlock()
 	}
 
 	if err := writeTorrentOutput(outPath, 0o666, true, mi.Write); err != nil {
@@ -195,6 +217,27 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 
 	result.WasModified = true
 	return result, nil
+}
+
+type pathLocker struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func (l *pathLocker) lock(path string) func() {
+	l.mu.Lock()
+	if l.locks == nil {
+		l.locks = make(map[string]*sync.Mutex)
+	}
+	pm, ok := l.locks[path]
+	if !ok {
+		pm = &sync.Mutex{}
+		l.locks[path] = pm
+	}
+	l.mu.Unlock()
+
+	pm.Lock()
+	return pm.Unlock
 }
 
 // ProcessTorrents modifies multiple torrent files according to the given options.
@@ -209,15 +252,60 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		return nil, err
 	}
 
-	results := make([]*Result, 0, len(paths))
-	for _, path := range paths {
-		result, err := ModifyTorrent(path, opts)
+	presetOpts, err := loadModifyPreset(opts)
+	if err != nil {
+		return nil, err
+	}
+	resolution := resolveModify(opts, presetOpts)
+
+	modifyOne := func(path string, ensureOutputDir func(string) error, lockPath func(string) func()) *Result {
+		mi, err := metainfo.LoadFromFile(path)
 		if err != nil {
-			// continue processing other files even if one fails
+			return &Result{
+				Path:  path,
+				Error: fmt.Errorf("could not load torrent: %w", err),
+			}
+		}
+		result, err := modifyLoadedTorrent(path, mi, opts, resolution, ensureOutputDir, lockPath)
+		if err != nil {
 			result.Error = err
 		}
-		results = append(results, result)
+		return result
 	}
+
+	if len(paths) == 1 {
+		return []*Result{modifyOne(paths[0], nil, nil)}, nil
+	}
+
+	var (
+		mkdirOnce sync.Once
+		mkdirErr  error
+	)
+	ensureOutputDir := func(dir string) error {
+		mkdirOnce.Do(func() {
+			mkdirErr = os.MkdirAll(dir, 0o755)
+		})
+		return mkdirErr
+	}
+
+	var locks pathLocker
+	results := make([]*Result, len(paths))
+	workers := min(len(paths), max(1, defaultWorkerCount(true)))
+	var nextIdx atomic.Int64
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(paths) {
+					return
+				}
+				results[idx] = modifyOne(paths[idx], ensureOutputDir, locks.lock)
+			}
+		})
+	}
+	wg.Wait()
 
 	return results, nil
 }

@@ -35,6 +35,7 @@ var seasonPackPatterns = []*regexp.Regexp{
 }
 
 var episodePattern = regexp.MustCompile(`(?i)S\d{1,2}E(\d{1,3})`)
+var seasonPattern = regexp.MustCompile(`(?i)S(\d{1,2})`)
 var multiEpisodePattern = regexp.MustCompile(`(?i)S\d{1,2}E(\d{1,3})(?:-E?|E)(\d{1,3})`)
 
 var videoExtensions = map[string]bool{
@@ -148,7 +149,6 @@ func extractSeasonEpisode(filename string) (season, episode int) {
 		episode, _ = strconv.Atoi(epMatches[1])
 	}
 
-	seasonPattern := regexp.MustCompile(`(?i)S(\d{1,2})`)
 	sMatches := seasonPattern.FindStringSubmatch(filename)
 	if len(sMatches) > 1 {
 		season, _ = strconv.Atoi(sMatches[1])

@@ -85,94 +85,129 @@ func splitPatterns(patternGroup string) []string {
 	return patterns
 }
 
-// matchPattern matches a pattern against a path using doublestar.
-// It handles case-insensitivity and proper directory matching.
-func matchPattern(pattern, relPath string, isDir bool) (bool, error) {
-	if pattern == "" || relPath == "" {
-		return false, nil
-	}
+type compiledPattern struct {
+	pattern   string
+	dirMiddle string
+}
 
+func compilePattern(pattern string) (compiledPattern, bool) {
 	pattern = normalizePattern(pattern)
+	if pattern == "" {
+		return compiledPattern{}, false
+	}
 	lowerPattern := strings.ToLower(pattern)
-	lowerPath := strings.ToLower(filepath.ToSlash(relPath))
-
-	// Try matching the path directly
-	match, err := doublestar.Match(lowerPattern, lowerPath)
-	if err != nil {
-		return false, err
+	var dirMiddle string
+	if strings.HasPrefix(lowerPattern, "**/") && strings.HasSuffix(lowerPattern, "/**") {
+		middle := strings.TrimSuffix(strings.TrimPrefix(lowerPattern, "**/"), "/**")
+		if !strings.ContainsAny(middle, "*?[{") {
+			dirMiddle = middle
+		}
 	}
-	if match {
-		return true, nil
+	return compiledPattern{
+		pattern:   lowerPattern,
+		dirMiddle: dirMiddle,
+	}, true
+}
+
+func pathHasSegment(lowerPath, want string) bool {
+	for segment := range strings.SplitSeq(lowerPath, "/") {
+		if segment == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasIgnoredDirSegment(lowerPath string) bool {
+	for segment := range strings.SplitSeq(lowerPath, "/") {
+		if slices.Contains(ignoredDirNames, segment) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p compiledPattern) match(lowerPath string, isDir bool) (bool, error) {
+	match, err := doublestar.Match(p.pattern, lowerPath)
+	if err != nil || match {
+		return match, err
 	}
 
-	// For directories, also try matching with trailing slash
-	// This allows patterns like "**/extras/**" to match directory "extras"
 	if isDir {
-		match, err = doublestar.Match(lowerPattern, lowerPath+"/")
-		if err != nil {
-			return false, err
+		match, err = doublestar.Match(p.pattern, lowerPath+"/")
+		if err != nil || match {
+			return match, err
 		}
-		if match {
+		if p.dirMiddle != "" && pathHasSegment(lowerPath, p.dirMiddle) {
 			return true, nil
-		}
-
-		// For patterns like "**/dirname/**", check if the directory is in the path
-		// This allows early directory skipping for recursive exclude patterns
-		if strings.HasPrefix(lowerPattern, "**/") && strings.HasSuffix(lowerPattern, "/**") {
-			// Extract the middle part: "**/extras/**" -> "extras"
-			middle := strings.TrimPrefix(lowerPattern, "**/")
-			middle = strings.TrimSuffix(middle, "/**")
-			// Only match if middle is a simple literal (no wildcards)
-			if !strings.ContainsAny(middle, "*?[{") {
-				pathParts := strings.Split(lowerPath, "/")
-				if slices.Contains(pathParts, middle) {
-					return true, nil
-				}
-			}
 		}
 	}
 
 	return false, nil
 }
 
-// shouldIgnoreEntry checks if a file or directory should be ignored based on
-// predefined patterns, user-defined include patterns, and user-defined exclude patterns.
-// It uses doublestar for full glob support including ** recursive matching.
-//
-// Parameters:
-//   - relPath: relative path from the torrent root (using forward slashes)
-//   - isDir: true if the entry is a directory
-//   - excludePatterns: patterns to exclude (glob syntax)
-//   - includePatterns: patterns to include (glob syntax, acts as whitelist)
-//
-// Logic:
-//  1. Check hardcoded ignored directory names (always ignored).
-//  2. Check built-in ignored file patterns (always ignored).
-//  3. If include patterns are provided:
-//     - For directories: always traverse (return false) to find matching files inside.
-//     - For files: must match at least one include pattern, otherwise ignored.
-//  4. Check exclude patterns: if matched, ignore the entry.
-//  5. If none of the above, keep the entry.
-func shouldIgnoreEntry(relPath string, isDir bool, excludePatterns []string, includePatterns []string) (bool, error) {
+func matchPattern(pattern, relPath string, isDir bool) (bool, error) {
+	if pattern == "" || relPath == "" {
+		return false, nil
+	}
+	compiled, ok := compilePattern(pattern)
+	if !ok {
+		return false, nil
+	}
+	return compiled.match(strings.ToLower(filepath.ToSlash(relPath)), isDir)
+}
+
+type ignoreMatcher struct {
+	includes    []compiledPattern
+	excludes    []compiledPattern
+	hasIncludes bool
+}
+
+func compilePatternGroups(groups []string) []compiledPattern {
+	if len(groups) == 0 {
+		return nil
+	}
+	compiled := make([]compiledPattern, 0, len(groups))
+	for _, group := range groups {
+		for _, raw := range splitPatterns(group) {
+			if p, ok := compilePattern(raw); ok {
+				compiled = append(compiled, p)
+			}
+		}
+	}
+	return compiled
+}
+
+func newIgnoreMatcher(excludePatterns, includePatterns []string) ignoreMatcher {
+	hasIncludes := len(includePatterns) > 0
+	if hasIncludes {
+		return ignoreMatcher{
+			includes:    compilePatternGroups(includePatterns),
+			hasIncludes: true,
+		}
+	}
+	return ignoreMatcher{
+		excludes: compilePatternGroups(excludePatterns),
+	}
+}
+
+func (m ignoreMatcher) shouldIgnore(relPath string, isDir bool) (bool, error) {
 	if relPath == "" || relPath == "." {
 		return false, nil
 	}
 
-	// Normalize path to forward slashes
-	relPath = filepath.ToSlash(relPath)
-	lowerRelPath := strings.ToLower(relPath)
+	lowerRelPath := strings.ToLower(filepath.ToSlash(relPath))
 
-	// 1. Check hardcoded ignored directory names (safety net)
-	segments := strings.Split(lowerRelPath, "/")
-	for _, segment := range segments {
-		if slices.Contains(ignoredDirNames, segment) {
-			return true, nil
-		}
+	if hasIgnoredDirSegment(lowerRelPath) {
+		return true, nil
 	}
 
-	// 2. Check built-in ignored patterns for files (always ignored)
 	if !isDir {
-		if isActiveTempTorrentFilename(segments[len(segments)-1]) {
+		base := lowerRelPath
+		if idx := strings.LastIndexByte(lowerRelPath, '/'); idx >= 0 {
+			base = lowerRelPath[idx+1:]
+		}
+		if isActiveTempTorrentFilename(base) {
 			return true, nil
 		}
 		for _, pattern := range ignoredPatterns {
@@ -182,88 +217,58 @@ func shouldIgnoreEntry(relPath string, isDir bool, excludePatterns []string, inc
 		}
 	}
 
-	// 3. Check include patterns if provided
-	if len(includePatterns) > 0 {
-		// For directories: always traverse to find matching files inside
+	if m.hasIncludes {
 		if isDir {
 			return false, nil
 		}
-
-		// For files: must match at least one include pattern
-		matchesInclude := false
-		for _, patternGroup := range includePatterns {
-			for _, pattern := range splitPatterns(patternGroup) {
-				if pattern == "" {
-					continue
-				}
-				match, err := matchPattern(pattern, relPath, false)
-				if err != nil {
-					return false, err
-				}
-				if match {
-					matchesInclude = true
-					break
-				}
+		for _, pattern := range m.includes {
+			match, err := pattern.match(lowerRelPath, false)
+			if err != nil {
+				return false, err
 			}
-			if matchesInclude {
-				break
+			if match {
+				return false, nil
 			}
 		}
-
-		if !matchesInclude {
-			return true, nil // Ignore file because no include pattern matched
-		}
-
-		return false, nil // Keep file because include patterns are a whitelist
+		return true, nil
 	}
 
-	// 4. Check exclude patterns
-	if len(excludePatterns) > 0 {
-		for _, patternGroup := range excludePatterns {
-			for _, pattern := range splitPatterns(patternGroup) {
-				if pattern == "" {
-					continue
-				}
-				match, err := matchPattern(pattern, relPath, isDir)
-				if err != nil {
-					return false, err
-				}
-				if match {
-					return true, nil // Ignore because it matches exclude pattern
-				}
-			}
+	for _, pattern := range m.excludes {
+		match, err := pattern.match(lowerRelPath, isDir)
+		if err != nil {
+			return false, err
+		}
+		if match {
+			return true, nil
 		}
 	}
 
-	// 5. Keep the entry (don't ignore)
 	return false, nil
 }
 
-// shouldIgnoreFile checks if a file should be ignored based on predefined patterns,
-// user-defined include patterns, and user-defined exclude patterns (glob matching).
-// This is a wrapper around shouldIgnoreEntry for backward compatibility.
-//
-// Deprecated: Use shouldIgnoreEntry directly for new code.
+func shouldIgnoreEntry(relPath string, isDir bool, excludePatterns []string, includePatterns []string) (bool, error) {
+	return newIgnoreMatcher(excludePatterns, includePatterns).shouldIgnore(relPath, isDir)
+}
+
 func shouldIgnoreFile(path string, excludePatterns []string, includePatterns []string) (bool, error) {
-	// For backward compatibility, extract just the filename and match against it
-	// This maintains the old behavior when called with absolute paths
 	filename := filepath.Base(path)
 	return shouldIgnoreEntry(filename, false, excludePatterns, includePatterns)
 }
 
-// shouldIgnoreDir checks if any directory segment in the path should be ignored.
-// This checks against the hardcoded ignoredDirNames list.
 func shouldIgnoreDir(path string) bool {
-	lowerPath := strings.ToLower(path)
-	segments := strings.FieldsFunc(lowerPath, func(r rune) bool {
-		return r == '/' || r == '\\'
-	})
-
-	for _, segment := range segments {
-		if slices.Contains(ignoredDirNames, segment) {
-			return true
+	start := 0
+	for i := 0; i <= len(path); i++ {
+		if i < len(path) && path[i] != '/' && path[i] != '\\' {
+			continue
 		}
+		if seg := path[start:i]; seg != "" {
+			for _, ignored := range ignoredDirNames {
+				if strings.EqualFold(seg, ignored) {
+					return true
+				}
+			}
+		}
+		start = i + 1
 	}
-
 	return false
 }
