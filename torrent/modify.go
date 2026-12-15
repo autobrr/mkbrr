@@ -288,99 +288,133 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		return mkdirErr
 	}
 
-	prepared := make([]preparedModify, len(paths))
-	workers := min(len(paths), max(1, defaultWorkerCount(true)))
-	var nextPrepare atomic.Int64
-
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				idx := int(nextPrepare.Add(1) - 1)
-				if idx >= len(paths) {
-					return
-				}
-				path := paths[idx]
-				mi, err := metainfo.LoadFromFile(path)
-				if err != nil {
-					prepared[idx] = preparedModify{
-						result: &Result{
-							Path:  path,
-							Error: fmt.Errorf("could not load torrent: %w", err),
-						},
-					}
-					continue
-				}
-				prepared[idx] = prepareModifyLoadedTorrent(path, mi, opts, resolution)
-			}
-		})
-	}
-	wg.Wait()
-
-	// Fall back to sequential execution when an earlier output overwrites a later input path.
-	lastInputIndex := make(map[string]int, len(paths))
-	for i, path := range paths {
-		lastInputIndex[normalizeModifyPath(path)] = i
-	}
-	for i, p := range prepared {
-		if !p.needsSave {
-			continue
-		}
-		if lastIdx, ok := lastInputIndex[normalizeModifyPath(p.outPath)]; ok && lastIdx > i {
-			results := make([]*Result, len(paths))
-			for j, path := range paths {
-				results[j] = modifySequential(path, ensureOutputDir)
-			}
-			return results, nil
-		}
-	}
-
-	// Group writes by destination so colliding outputs stay in input order while distinct outputs run concurrently.
 	results := make([]*Result, len(paths))
-	groupIndexByDest := make(map[string]int, len(paths))
-	writeGroups := make([][]preparedModify, 0, len(paths))
-	for i, p := range prepared {
-		results[i] = p.result
-		if !p.needsSave {
+	workers := min(len(paths), max(1, defaultWorkerCount(true)))
+	// Bound retained MetaInfo payloads per batch while preserving input-order semantics across batches.
+	batchSize := max(workers*2, 16)
+
+	for batchStart := 0; batchStart < len(paths); batchStart += batchSize {
+		batchEnd := min(batchStart+batchSize, len(paths))
+		batchPaths := paths[batchStart:batchEnd]
+
+		prepared := make([]preparedModify, len(batchPaths))
+		batchWorkers := min(len(batchPaths), workers)
+		var nextPrepare atomic.Int64
+
+		var wg sync.WaitGroup
+		for range batchWorkers {
+			wg.Go(func() {
+				for {
+					idx := int(nextPrepare.Add(1) - 1)
+					if idx >= len(batchPaths) {
+						return
+					}
+					path := batchPaths[idx]
+					mi, err := metainfo.LoadFromFile(path)
+					if err != nil {
+						prepared[idx] = preparedModify{
+							result: &Result{
+								Path:  path,
+								Error: fmt.Errorf("could not load torrent: %w", err),
+							},
+						}
+						continue
+					}
+					prepared[idx] = prepareModifyLoadedTorrent(path, mi, opts, resolution)
+				}
+			})
+		}
+		wg.Wait()
+
+		// Fall back to sequential execution for this batch when an earlier output overwrites a later input path.
+		lastInputIndex := make(map[string]int, len(batchPaths))
+		for i, path := range batchPaths {
+			lastInputIndex[normalizeModifyPath(path)] = i
+		}
+		overlapsLaterInput := false
+		for i, p := range prepared {
+			if !p.needsSave {
+				continue
+			}
+			if lastIdx, ok := lastInputIndex[normalizeModifyPath(p.outPath)]; ok && lastIdx > i {
+				overlapsLaterInput = true
+				break
+			}
+		}
+		if overlapsLaterInput {
+			for i, path := range batchPaths {
+				results[batchStart+i] = modifySequential(path, ensureOutputDir)
+			}
 			continue
 		}
-		dest := normalizeModifyPath(p.outPath)
-		groupIdx, exists := groupIndexByDest[dest]
-		if !exists {
-			groupIdx = len(writeGroups)
-			groupIndexByDest[dest] = groupIdx
-			writeGroups = append(writeGroups, nil)
-		}
-		writeGroups[groupIdx] = append(writeGroups[groupIdx], p)
-	}
 
-	if len(writeGroups) == 0 {
-		return results, nil
-	}
-
-	writeWorkers := min(len(writeGroups), workers)
-	var nextGroup atomic.Int64
-	for range writeWorkers {
-		wg.Go(func() {
-			for {
-				idx := int(nextGroup.Add(1) - 1)
-				if idx >= len(writeGroups) {
-					return
-				}
-				for _, p := range writeGroups[idx] {
-					_ = savePreparedModify(p, ensureOutputDir)
-				}
+		// Group writes by destination so colliding outputs stay in input order while distinct outputs run concurrently.
+		groupIndexByDest := make(map[string]int, len(batchPaths))
+		writeGroups := make([][]preparedModify, 0, len(batchPaths))
+		for i, p := range prepared {
+			results[batchStart+i] = p.result
+			if !p.needsSave {
+				continue
 			}
-		})
+			dest := normalizeModifyPath(p.outPath)
+			groupIdx, exists := groupIndexByDest[dest]
+			if !exists {
+				groupIdx = len(writeGroups)
+				groupIndexByDest[dest] = groupIdx
+				writeGroups = append(writeGroups, nil)
+			}
+			writeGroups[groupIdx] = append(writeGroups[groupIdx], p)
+		}
+
+		if len(writeGroups) == 0 {
+			continue
+		}
+
+		writeWorkers := min(len(writeGroups), batchWorkers)
+		var nextGroup atomic.Int64
+		for range writeWorkers {
+			wg.Go(func() {
+				for {
+					idx := int(nextGroup.Add(1) - 1)
+					if idx >= len(writeGroups) {
+						return
+					}
+					for i := range writeGroups[idx] {
+						_ = savePreparedModify(writeGroups[idx][i], ensureOutputDir)
+						writeGroups[idx][i].mi = nil
+					}
+				}
+			})
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	return results, nil
 }
 
-func normalizeModifyPath(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
-		return abs
+func resolveExistingDir(dir string) string {
+	var tail []string
+	cur := dir
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return dir
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-	return filepath.Clean(path)
+}
+
+func normalizeModifyPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	return filepath.Join(resolveExistingDir(filepath.Dir(abs)), filepath.Base(abs))
 }

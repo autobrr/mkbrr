@@ -413,11 +413,15 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 			}
 			if statInfo.IsDir() {
 				if shouldIgnoreDir(currentPath) || shouldIgnoreDir(resolvedPath) {
-					return nil
+					return filepath.SkipDir
 				}
 				if relPath != "" {
-					if _, err := matcher.shouldIgnore(relPath, true); err != nil {
+					shouldSkip, err := matcher.shouldIgnore(relPath, true)
+					if err != nil {
 						return fmt.Errorf("error processing directory patterns for %q: %w", currentPath, err)
+					}
+					if shouldSkip {
+						return filepath.SkipDir
 					}
 				}
 				return nil

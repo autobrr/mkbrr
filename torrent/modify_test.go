@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/autobrr/go-torrent/bencode"
@@ -1372,5 +1373,61 @@ presets:
 			Version:    "test",
 		})
 		require.Error(t, err)
+	})
+
+	t.Run("preserves input order across symlinked directory aliases", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("skipping symlink test on Windows")
+		}
+		realDir := filepath.Join(dir, "real-alias-dir")
+		aliasDir := filepath.Join(dir, "symlink-alias-dir")
+		require.NoError(t, os.MkdirAll(realDir, 0o755))
+		require.NoError(t, os.Symlink(realDir, aliasDir))
+
+		writeIn := func(targetDir, name string) string {
+			t.Helper()
+			info := metainfo.Info{
+				Name:        name,
+				PieceLength: 1 << 16,
+				Length:      1 << 16,
+				Pieces:      make([]byte, 20),
+			}
+			infoBytes, err := bencode.Marshal(info)
+			require.NoError(t, err)
+			mi := metainfo.MetaInfo{
+				Announce:  "https://old.example/announce",
+				InfoBytes: infoBytes,
+			}
+			p := filepath.Join(targetDir, name+".torrent")
+			f, err := os.Create(p)
+			require.NoError(t, err)
+			require.NoError(t, mi.Write(f))
+			require.NoError(t, f.Close())
+			return p
+		}
+
+		a := writeIn(realDir, "alias-first")
+		writeIn(realDir, "alias-second")
+		bViaAlias := filepath.Join(aliasDir, "alias-second.torrent")
+
+		for range 10 {
+			results, err := ProcessTorrents([]string{a, bViaAlias}, ModifyOptions{
+				ModifySettings: ModifySettings{
+					TrackerURLs:   []string{"https://alias.example/announce"},
+					OutputPattern: "combined",
+				},
+				Version: "test",
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			require.NoError(t, results[0].Error)
+			require.NoError(t, results[1].Error)
+
+			loaded, err := LoadFromFile(filepath.Join(realDir, "combined.torrent"))
+			require.NoError(t, err)
+			info, err := loaded.UnmarshalInfo()
+			require.NoError(t, err)
+			assert.Equal(t, "alias-second", info.Name)
+		}
 	})
 }

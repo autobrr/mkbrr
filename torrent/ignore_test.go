@@ -685,6 +685,11 @@ func TestShouldIgnoreDir(t *testing.T) {
 			path:       "C:\\some\\path\\@eaDir\\file",
 			wantIgnore: true,
 		},
+		{
+			name:       "should preserve unicode lowercasing for @eadir",
+			path:       "/some/path/@ead\u0130r/file",
+			wantIgnore: true,
+		},
 	}
 
 	for _, tt := range tests {

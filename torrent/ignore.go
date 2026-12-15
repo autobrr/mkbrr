@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
@@ -255,18 +256,28 @@ func shouldIgnoreFile(path string, excludePatterns []string, includePatterns []s
 	return shouldIgnoreEntry(filename, false, excludePatterns, includePatterns)
 }
 
+func isIgnoredDirSegment(seg string) bool {
+	for i := range len(seg) {
+		if seg[i] >= utf8.RuneSelf {
+			return slices.Contains(ignoredDirNames, strings.ToLower(seg))
+		}
+	}
+	for _, ignored := range ignoredDirNames {
+		if strings.EqualFold(seg, ignored) {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldIgnoreDir(path string) bool {
 	start := 0
 	for i := 0; i <= len(path); i++ {
 		if i < len(path) && path[i] != '/' && path[i] != '\\' {
 			continue
 		}
-		if seg := path[start:i]; seg != "" {
-			for _, ignored := range ignoredDirNames {
-				if strings.EqualFold(seg, ignored) {
-					return true
-				}
-			}
+		if seg := path[start:i]; seg != "" && isIgnoredDirSegment(seg) {
+			return true
 		}
 		start = i + 1
 	}
