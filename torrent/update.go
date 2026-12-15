@@ -612,23 +612,71 @@ func describeNewFiles(files []fileEntry, baseDir string, inputIsDir bool) ([]reu
 	return newFiles, nil
 }
 
-// findUniquePath returns the sole unused exact or Unicode-normalized path match.
-func findUniquePath(files []reuseFile, used []bool, filePath string, normalized bool) (int, bool) {
-	want := filePath
+type pathSlot struct {
+	first int
+	extra []int
+}
+
+type pathIndex struct {
+	files []reuseFile
+	exact map[string]pathSlot
+	norm  map[string]pathSlot
+}
+
+func addPathSlot(index map[string]pathSlot, key string, fileIndex int) {
+	if slot, exists := index[key]; exists {
+		slot.extra = append(slot.extra, fileIndex)
+		index[key] = slot
+		return
+	}
+	index[key] = pathSlot{first: fileIndex}
+}
+
+func newPathIndex(files []reuseFile) *pathIndex {
+	exact := make(map[string]pathSlot, len(files))
+	for i, file := range files {
+		addPathSlot(exact, file.path, i)
+	}
+	return &pathIndex{
+		files: files,
+		exact: exact,
+	}
+}
+
+func (p *pathIndex) ensureNorm(used []bool) {
+	if p.norm != nil {
+		return
+	}
+	p.norm = make(map[string]pathSlot)
+	for i, file := range p.files {
+		if used[i] {
+			continue
+		}
+		addPathSlot(p.norm, pathKey(file.path), i)
+	}
+}
+
+func (p *pathIndex) findUnique(used []bool, filePath string, normalized bool) (int, bool) {
+	var (
+		slot pathSlot
+		ok   bool
+	)
 	if normalized {
-		want = pathKey(filePath)
+		p.ensureNorm(used)
+		slot, ok = p.norm[pathKey(filePath)]
+	} else {
+		slot, ok = p.exact[filePath]
+	}
+	if !ok {
+		return -1, false
 	}
 
 	match := -1
-	for index, file := range files {
+	if !used[slot.first] {
+		match = slot.first
+	}
+	for _, index := range slot.extra {
 		if used[index] {
-			continue
-		}
-		candidate := file.path
-		if normalized {
-			candidate = pathKey(candidate)
-		}
-		if candidate != want {
 			continue
 		}
 		if match >= 0 {
@@ -639,7 +687,6 @@ func findUniquePath(files []reuseFile, used []bool, filePath string, normalized 
 	return match, false
 }
 
-// matchFiles maps files that can safely reuse old bytes; unmatched entries are additions or deletions.
 func (r *pieceReuse) matchFiles(newFiles []reuseFile) ([]int, error) {
 	mapping := make([]int, len(newFiles))
 	for i := range mapping {
@@ -647,6 +694,8 @@ func (r *pieceReuse) matchFiles(newFiles []reuseFile) ([]int, error) {
 	}
 	oldUsed := make([]bool, len(r.oldFiles))
 	newUsed := make([]bool, len(newFiles))
+	oldIndex := newPathIndex(r.oldFiles)
+	newIndex := newPathIndex(newFiles)
 
 	renameKeys := make([]string, 0, len(r.renames))
 	for oldPath := range r.renames {
@@ -657,60 +706,60 @@ func (r *pieceReuse) matchFiles(newFiles []reuseFile) ([]int, error) {
 	pendingRenames := make([]string, 0, len(renameKeys))
 	for _, oldPath := range renameKeys {
 		newPath := r.renames[oldPath]
-		oldIndex, oldAmbiguous := findUniquePath(r.oldFiles, oldUsed, oldPath, false)
-		newIndex, newAmbiguous := findUniquePath(newFiles, newUsed, newPath, false)
-		if oldAmbiguous || newAmbiguous || oldIndex < 0 || newIndex < 0 {
+		oldIdx, oldAmbiguous := oldIndex.findUnique(oldUsed, oldPath, false)
+		newIdx, newAmbiguous := newIndex.findUnique(newUsed, newPath, false)
+		if oldAmbiguous || newAmbiguous || oldIdx < 0 || newIdx < 0 {
 			pendingRenames = append(pendingRenames, oldPath)
 			continue
 		}
-		if r.oldFiles[oldIndex].length != newFiles[newIndex].length {
-			return nil, fmt.Errorf("renamed file %q changed size from %d to %d bytes", oldPath, r.oldFiles[oldIndex].length, newFiles[newIndex].length)
+		if r.oldFiles[oldIdx].length != newFiles[newIdx].length {
+			return nil, fmt.Errorf("renamed file %q changed size from %d to %d bytes", oldPath, r.oldFiles[oldIdx].length, newFiles[newIdx].length)
 		}
-		mapping[newIndex] = oldIndex
-		oldUsed[oldIndex] = true
-		newUsed[newIndex] = true
+		mapping[newIdx] = oldIdx
+		oldUsed[oldIdx] = true
+		newUsed[newIdx] = true
 	}
 
 	for _, oldPath := range pendingRenames {
 		newPath := r.renames[oldPath]
-		oldIndex, oldAmbiguous := findUniquePath(r.oldFiles, oldUsed, oldPath, true)
+		oldIdx, oldAmbiguous := oldIndex.findUnique(oldUsed, oldPath, true)
 		if oldAmbiguous {
 			return nil, fmt.Errorf("rename source %q is ambiguous after Unicode normalization", oldPath)
 		}
-		if oldIndex < 0 {
+		if oldIdx < 0 {
 			return nil, fmt.Errorf("rename source %q is not an unmatched file in the torrent", oldPath)
 		}
-		newIndex, newAmbiguous := findUniquePath(newFiles, newUsed, newPath, true)
+		newIdx, newAmbiguous := newIndex.findUnique(newUsed, newPath, true)
 		if newAmbiguous {
 			return nil, fmt.Errorf("rename destination %q is ambiguous after Unicode normalization", newPath)
 		}
-		if newIndex < 0 {
+		if newIdx < 0 {
 			return nil, fmt.Errorf("rename destination %q is not an unmatched file in the content", newPath)
 		}
-		if r.oldFiles[oldIndex].length != newFiles[newIndex].length {
-			return nil, fmt.Errorf("renamed file %q changed size from %d to %d bytes", oldPath, r.oldFiles[oldIndex].length, newFiles[newIndex].length)
+		if r.oldFiles[oldIdx].length != newFiles[newIdx].length {
+			return nil, fmt.Errorf("renamed file %q changed size from %d to %d bytes", oldPath, r.oldFiles[oldIdx].length, newFiles[newIdx].length)
 		}
-		mapping[newIndex] = oldIndex
-		oldUsed[oldIndex] = true
-		newUsed[newIndex] = true
+		mapping[newIdx] = oldIdx
+		oldUsed[oldIdx] = true
+		newUsed[newIdx] = true
 	}
 
 	matchUnchanged := func(normalized bool) {
-		for newIndex, newFile := range newFiles {
-			if newUsed[newIndex] {
+		for idx, newFile := range newFiles {
+			if newUsed[idx] {
 				continue
 			}
-			uniqueNewIndex, newAmbiguous := findUniquePath(newFiles, newUsed, newFile.path, normalized)
-			if newAmbiguous || uniqueNewIndex != newIndex {
+			uniqueNewIdx, newAmbiguous := newIndex.findUnique(newUsed, newFile.path, normalized)
+			if newAmbiguous || uniqueNewIdx != idx {
 				continue
 			}
-			oldIndex, oldAmbiguous := findUniquePath(r.oldFiles, oldUsed, newFile.path, normalized)
-			if oldAmbiguous || oldIndex < 0 || r.oldFiles[oldIndex].length != newFile.length {
+			oldIdx, oldAmbiguous := oldIndex.findUnique(oldUsed, newFile.path, normalized)
+			if oldAmbiguous || oldIdx < 0 || r.oldFiles[oldIdx].length != newFile.length {
 				continue
 			}
-			mapping[newIndex] = oldIndex
-			oldUsed[oldIndex] = true
-			newUsed[newIndex] = true
+			mapping[idx] = oldIdx
+			oldUsed[oldIdx] = true
+			newUsed[idx] = true
 		}
 	}
 	matchUnchanged(false)

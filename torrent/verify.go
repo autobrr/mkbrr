@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -336,6 +337,10 @@ func (v *pieceVerifier) optimizeForWorkload() (int, int) {
 		numWorkers = defaultWorkerCount(true)
 	}
 
+	if v.pieceLen > 0 {
+		readSize = int(min(int64(readSize), v.pieceLen))
+	}
+
 	if numWorkers > v.numPieces {
 		numWorkers = v.numPieces
 	}
@@ -498,23 +503,32 @@ func (v *pieceVerifier) verifyPiecesContext(ctx context.Context, numWorkersOverr
 	return ctx.Err()
 }
 
-// verifyPieceRange processes and verifies a specific range of pieces.
 func (v *pieceVerifier) verifyPieceRange(ctx context.Context, startPiece, endPiece int, completedPieces *uint64) error {
 	bufp := v.bufferPool.Get().(*[]byte)
 	defer v.bufferPool.Put(bufp)
 	buf := *bufp
 
 	hasher := sha1.New()
-	readers := make([]*fileReader, len(v.files))
-	defer func() {
-		for _, r := range readers {
-			if r != nil && r.file != nil {
-				r.file.Close()
-			}
+	// pieces and the files within them are verified in ascending order, so a
+	// single open reader suffices: one FD per worker regardless of file count
+	var reader *fileReader
+	readerIndex := -1
+	closeReader := func() {
+		if reader != nil {
+			_ = reader.file.Close()
+			reader = nil
+			readerIndex = -1
 		}
-	}()
+	}
+	defer closeReader()
 
-	currentFileIndex := 0
+	startOffset := int64(startPiece) * v.pieceLen
+	missingIdx := sort.Search(len(v.missingRanges), func(i int) bool {
+		return v.missingRanges[i][1] > startOffset
+	})
+	currentFileIndex := sort.Search(len(v.files), func(i int) bool {
+		return v.files[i].offset+v.files[i].length > startOffset
+	})
 
 	for pieceIndex := startPiece; pieceIndex < endPiece; pieceIndex++ {
 		if err := ctx.Err(); err != nil {
@@ -526,22 +540,17 @@ func (v *pieceVerifier) verifyPieceRange(ctx context.Context, startPiece, endPie
 		pieceOffset := int64(pieceIndex) * v.pieceLen
 		pieceEndOffset := pieceOffset + v.pieceLen
 
-		// Check if this piece falls within a known missing range
-		isMissing := false
-		for _, r := range v.missingRanges {
-			if pieceOffset < r[1] && pieceEndOffset > r[0] {
-				isMissing = true
-				break
-			}
+		for missingIdx < len(v.missingRanges) && v.missingRanges[missingIdx][1] <= pieceOffset {
+			missingIdx++
 		}
+		isMissing := missingIdx < len(v.missingRanges) && v.missingRanges[missingIdx][0] < pieceEndOffset
 
 		if isMissing {
 			v.missingPieces.Add(1)
 			atomic.AddUint64(completedPieces, 1)
-			continue // Skip hashing/comparison for missing pieces
+			continue
 		}
 
-		// If not missing, proceed to hash and compare
 		hasher.Reset()
 		bytesHashedThisPiece := int64(0)
 		var actualHashBuf [sha1.Size]byte
@@ -556,7 +565,6 @@ func (v *pieceVerifier) verifyPieceRange(ctx context.Context, startPiece, endPie
 			}
 		}
 		if !foundStartFile {
-			// Should not happen if missingRanges logic is correct and piece is not missing
 			v.badPieces.Add(1)
 			v.mutex.Lock()
 			v.badPieceIndices = append(v.badPieceIndices, pieceIndex)
@@ -584,24 +592,24 @@ func (v *pieceVerifier) verifyPieceRange(ctx context.Context, startPiece, endPie
 				continue
 			}
 
-			reader := readers[fIdx]
-			if reader == nil {
+			if readerIndex != fIdx {
+				closeReader()
 				f, err := os.OpenFile(file.path, os.O_RDONLY, 0)
 				if err != nil {
-					// File became unreadable after initial check? Mark as bad.
 					v.badPieces.Add(1)
 					v.mutex.Lock()
 					v.badPieceIndices = append(v.badPieceIndices, pieceIndex)
 					v.mutex.Unlock()
-					goto nextPiece // Use goto to ensure completedPieces is incremented
+					goto nextPiece
 				}
-				reader = &fileReader{file: f, position: -1}
-				readers[fIdx] = reader
+				reader = &fileReader{file: f, position: 0}
+				readerIndex = fIdx
 			}
 
 			if reader.position != readStartInFile {
 				_, err := reader.file.Seek(readStartInFile, io.SeekStart)
 				if err != nil {
+					closeReader()
 					v.badPieces.Add(1)
 					v.mutex.Lock()
 					v.badPieceIndices = append(v.badPieceIndices, pieceIndex)
@@ -622,6 +630,7 @@ func (v *pieceVerifier) verifyPieceRange(ctx context.Context, startPiece, endPie
 				}
 				n, err := reader.file.Read(buf[:readSize])
 				if err != nil && err != io.EOF {
+					closeReader()
 					v.badPieces.Add(1)
 					v.mutex.Lock()
 					v.badPieceIndices = append(v.badPieceIndices, pieceIndex)

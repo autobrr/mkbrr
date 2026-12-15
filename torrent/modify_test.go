@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/autobrr/go-torrent/bencode"
@@ -1221,4 +1222,212 @@ func TestModifyTorrent_TrackerFlagConflicts(t *testing.T) {
 			require.EqualError(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestProcessTorrents_ParallelOrderAndSameOutputPath(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	outDir := filepath.Join(dir, "out")
+	require.NoError(t, os.MkdirAll(inDir, 0o755))
+
+	presetPath := filepath.Join(dir, "presets.yaml")
+	require.NoError(t, os.WriteFile(presetPath, []byte(`version: 1
+presets:
+  batch:
+    trackers:
+      - https://new.example/announce
+    source: BATCH
+`), 0o600))
+
+	makeTorrent := func(name string) string {
+		t.Helper()
+		info := metainfo.Info{
+			Name:        name,
+			PieceLength: 1 << 16,
+			Length:      1 << 16,
+			Pieces:      make([]byte, 20),
+		}
+		infoBytes, err := bencode.Marshal(info)
+		require.NoError(t, err)
+		mi := metainfo.MetaInfo{
+			Announce:  "https://old.example/announce",
+			InfoBytes: infoBytes,
+		}
+		p := filepath.Join(inDir, name+".torrent")
+		f, err := os.Create(p)
+		require.NoError(t, err)
+		require.NoError(t, mi.Write(f))
+		require.NoError(t, f.Close())
+		return p
+	}
+
+	t.Run("preserves order across parallel workers and mixed errors", func(t *testing.T) {
+		paths := make([]string, 12)
+		for i := range paths {
+			if i == 5 {
+				paths[i] = filepath.Join(inDir, "does-not-exist.torrent")
+				continue
+			}
+			paths[i] = makeTorrent(fmt.Sprintf("item-%02d", i))
+		}
+
+		results, err := ProcessTorrents(paths, ModifyOptions{
+			ModifySettings: ModifySettings{OutputDir: outDir},
+			PresetName:     "batch",
+			PresetFile:     presetPath,
+			Version:        "test",
+		})
+		require.NoError(t, err)
+		require.Len(t, results, len(paths))
+
+		for i, res := range results {
+			assert.Equal(t, paths[i], res.Path)
+			if i == 5 {
+				require.Error(t, res.Error)
+				assert.False(t, res.WasModified)
+				continue
+			}
+			require.NoError(t, res.Error)
+			assert.True(t, res.WasModified)
+			loaded, err := LoadFromFile(res.OutputPath)
+			require.NoError(t, err)
+			assert.Equal(t, "https://new.example/announce", loaded.Announce)
+		}
+	})
+
+	t.Run("preserves input order for distinct inputs targeting the same output path", func(t *testing.T) {
+		sameOutDir := filepath.Join(dir, "same-out")
+		paths := make([]string, 8)
+		for i := range paths {
+			paths[i] = makeTorrent(fmt.Sprintf("colliding-%02d", i))
+		}
+
+		for range 10 {
+			results, err := ProcessTorrents(paths, ModifyOptions{
+				ModifySettings: ModifySettings{
+					TrackerURLs:   []string{"https://shared.example/announce"},
+					OutputDir:     sameOutDir,
+					OutputPattern: "combined",
+				},
+				Version: "test",
+			})
+			require.NoError(t, err)
+			require.Len(t, results, len(paths))
+			for _, res := range results {
+				require.NoError(t, res.Error)
+				assert.True(t, res.WasModified)
+				assert.Equal(t, filepath.Join(sameOutDir, "combined.torrent"), res.OutputPath)
+			}
+			loaded, err := LoadFromFile(filepath.Join(sameOutDir, "combined.torrent"))
+			require.NoError(t, err)
+			info, err := loaded.UnmarshalInfo()
+			require.NoError(t, err)
+			assert.Equal(t, "colliding-07", info.Name)
+			assert.Equal(t, "https://shared.example/announce", loaded.Announce)
+		}
+	})
+
+	t.Run("preserves sequential semantics for duplicate in-place inputs", func(t *testing.T) {
+		inPlaceDir := filepath.Join(dir, "inplace")
+		require.NoError(t, os.MkdirAll(inPlaceDir, 0o755))
+
+		info := metainfo.Info{
+			Name:        "inplace-item",
+			PieceLength: 1 << 16,
+			Length:      1 << 16,
+			Pieces:      make([]byte, 20),
+		}
+		infoBytes, err := bencode.Marshal(info)
+		require.NoError(t, err)
+		mi := metainfo.MetaInfo{
+			Announce:  "https://old.example/announce",
+			InfoBytes: infoBytes,
+		}
+		in := filepath.Join(inPlaceDir, "inplace-item.torrent")
+		f, err := os.Create(in)
+		require.NoError(t, err)
+		require.NoError(t, mi.Write(f))
+		require.NoError(t, f.Close())
+
+		results, err := ProcessTorrents([]string{in, in}, ModifyOptions{
+			ModifySettings: ModifySettings{
+				TrackerURLs: []string{"https://updated.example/announce"},
+				OutputDir:   inPlaceDir,
+				SkipPrefix:  true,
+			},
+			Version: "test",
+		})
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+
+	t.Run("fails upfront on missing preset", func(t *testing.T) {
+		in := makeTorrent("preset-err")
+		_, err := ProcessTorrents([]string{in, in}, ModifyOptions{
+			PresetName: "nonexistent",
+			PresetFile: presetPath,
+			Version:    "test",
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("preserves input order across symlinked directory aliases", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("skipping symlink test on Windows")
+		}
+		realDir := filepath.Join(dir, "real-alias-dir")
+		aliasDir := filepath.Join(dir, "symlink-alias-dir")
+		require.NoError(t, os.MkdirAll(realDir, 0o755))
+		require.NoError(t, os.Symlink(realDir, aliasDir))
+
+		writeIn := func(targetDir, name string) string {
+			t.Helper()
+			info := metainfo.Info{
+				Name:        name,
+				PieceLength: 1 << 16,
+				Length:      1 << 16,
+				Pieces:      make([]byte, 20),
+			}
+			infoBytes, err := bencode.Marshal(info)
+			require.NoError(t, err)
+			mi := metainfo.MetaInfo{
+				Announce:  "https://old.example/announce",
+				InfoBytes: infoBytes,
+			}
+			p := filepath.Join(targetDir, name+".torrent")
+			f, err := os.Create(p)
+			require.NoError(t, err)
+			require.NoError(t, mi.Write(f))
+			require.NoError(t, f.Close())
+			return p
+		}
+
+		a := writeIn(realDir, "alias-first")
+		writeIn(realDir, "alias-second")
+		bViaAlias := filepath.Join(aliasDir, "alias-second.torrent")
+
+		for range 10 {
+			results, err := ProcessTorrents([]string{a, bViaAlias}, ModifyOptions{
+				ModifySettings: ModifySettings{
+					TrackerURLs:   []string{"https://alias.example/announce"},
+					OutputPattern: "combined",
+				},
+				Version: "test",
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			require.NoError(t, results[0].Error)
+			require.NoError(t, results[1].Error)
+
+			loaded, err := LoadFromFile(filepath.Join(realDir, "combined.torrent"))
+			require.NoError(t, err)
+			info, err := loaded.UnmarshalInfo()
+			require.NoError(t, err)
+			assert.Equal(t, "alias-second", info.Name)
+		}
+	})
 }

@@ -858,3 +858,78 @@ func TestVerifyData_EdgeCases(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyData_ManyFilesAndMissingRanges(t *testing.T) {
+	const (
+		numFiles    = 320
+		fileSize    = 4 << 10
+		pieceLenExp = uint(15) // 32 KiB
+	)
+
+	root := t.TempDir()
+	contentDir := filepath.Join(root, "pack")
+	if err := os.MkdirAll(contentDir, 0o755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+
+	buf := make([]byte, fileSize)
+	for i := range numFiles {
+		for j := range buf {
+			buf[j] = byte((i + j) % 251)
+		}
+		p := filepath.Join(contentDir, fmt.Sprintf("f_%04d.bin", i))
+		if err := os.WriteFile(p, buf, 0o644); err != nil {
+			t.Fatalf("write file %d failed: %v", i, err)
+		}
+	}
+
+	torrentPath := filepath.Join(root, "pack.torrent")
+	exp := pieceLenExp
+	if _, err := Create(CreateOptions{
+		Path:           contentDir,
+		OutputPath:     torrentPath,
+		PieceLengthExp: &exp,
+		NoCreator:      true,
+		NoDate:         true,
+		Quiet:          true,
+	}); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+
+	// Verify all 320 files cleanly with 4 workers (exceeds 256 soft FD limit if FDs leaked).
+	res, err := VerifyData(VerifyOptions{
+		TorrentPath: torrentPath,
+		ContentPath: contentDir,
+		Workers:     4,
+		Quiet:       true,
+	})
+	if err != nil {
+		t.Fatalf("verify all failed: %v", err)
+	}
+	if res.BadPieces != 0 || res.MissingPieces != 0 || res.GoodPieces != res.TotalPieces {
+		t.Fatalf("unexpected full verify result: %+v", res)
+	}
+
+	// Remove every 16th file and check missing piece count matches linear overlap.
+	for i := 0; i < numFiles; i += 16 {
+		p := filepath.Join(contentDir, fmt.Sprintf("f_%04d.bin", i))
+		if err := os.Remove(p); err != nil {
+			t.Fatalf("remove file %d failed: %v", i, err)
+		}
+	}
+
+	partial, err := VerifyData(VerifyOptions{
+		TorrentPath: torrentPath,
+		ContentPath: contentDir,
+		Workers:     4,
+		Quiet:       true,
+	})
+	if err != nil {
+		t.Fatalf("verify partial failed: %v", err)
+	}
+	// Each 32 KiB piece holds 8 files of 4 KiB, so removing every 16th file hits every 2nd piece.
+	wantMissing := res.TotalPieces / 2
+	if partial.MissingPieces != wantMissing || partial.BadPieces != 0 || partial.GoodPieces != res.TotalPieces-wantMissing {
+		t.Fatalf("unexpected partial verify result: %+v (want missing=%d)", partial, wantMissing)
+	}
+}

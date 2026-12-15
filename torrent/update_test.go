@@ -1242,3 +1242,100 @@ func updateTestPaths(files []metainfo.FileInfo) []string {
 	}
 	return paths
 }
+
+func TestPieceReuseMatchFiles_NormalizedDisambiguationAndDuplicates(t *testing.T) {
+	nfc := "caf\u00e9.bin"
+	nfd := "cafe\u0301.bin"
+
+	t.Run("exact match frees normalized twin", func(t *testing.T) {
+		r := &pieceReuse{
+			oldFiles: []reuseFile{
+				{path: nfc, length: 100, offset: 0},
+				{path: nfd, length: 200, offset: 100},
+			},
+			renames: map[string]string{
+				nfc: "renamed.bin",
+			},
+		}
+		newFiles := []reuseFile{
+			{path: "renamed.bin", length: 100, offset: 0},
+			{path: nfc, length: 200, offset: 100},
+		}
+
+		mapping, err := r.matchFiles(newFiles)
+		require.NoError(t, err)
+		assert.Equal(t, []int{0, 1}, mapping)
+	})
+
+	t.Run("duplicate paths remain ambiguous", func(t *testing.T) {
+		r := &pieceReuse{
+			oldFiles: []reuseFile{
+				{path: "dup.bin", length: 100, offset: 0},
+				{path: "dup.bin", length: 100, offset: 100},
+			},
+		}
+		newFiles := []reuseFile{
+			{path: "dup.bin", length: 100, offset: 0},
+		}
+
+		mapping, err := r.matchFiles(newFiles)
+		require.NoError(t, err)
+		assert.Equal(t, []int{-1}, mapping)
+	})
+}
+
+func TestPieceHasher_ReusablePiecesDistribution(t *testing.T) {
+	const (
+		pieceLen    = int64(16 << 10)
+		totalPieces = 20
+	)
+	contentPath := filepath.Join(t.TempDir(), "payload.bin")
+	data := make([]byte, int(pieceLen)*totalPieces)
+	for i := range data {
+		data[i] = byte((i*31 + 7) % 251)
+	}
+	require.NoError(t, os.WriteFile(contentPath, data, 0o644))
+
+	files := []fileEntry{{path: contentPath, length: int64(len(data))}}
+
+	baseline := newPieceHasher(files, pieceLen, totalPieces, &mockDisplay{})
+	require.NoError(t, baseline.hashPieces(2))
+
+	t.Run("reuses prefix and hashes tail across workers", func(t *testing.T) {
+		reusable := make(map[int][]byte, totalPieces-4)
+		for i := range totalPieces - 4 {
+			reusable[i] = append([]byte(nil), baseline.pieces[i]...)
+		}
+		h := newPieceHasher(files, pieceLen, totalPieces, &mockDisplay{})
+		h.reusablePieces = reusable
+		require.NoError(t, h.hashPieces(4))
+		assert.Equal(t, baseline.pieceHashStorage, h.pieceHashStorage)
+		assert.Equal(t, int64(4)*pieceLen, h.bytesProcessed.Load())
+	})
+
+	t.Run("all pieces reused skips hashing", func(t *testing.T) {
+		reusable := make(map[int][]byte, totalPieces)
+		for i := range totalPieces {
+			reusable[i] = append([]byte(nil), baseline.pieces[i]...)
+		}
+		var calls [][2]int
+		disp := &callbackDisplayer{
+			callback: func(completed, total int, _ float64) {
+				calls = append(calls, [2]int{completed, total})
+			},
+		}
+		h := newPieceHasher(files, pieceLen, totalPieces, disp)
+		h.reusablePieces = reusable
+		require.NoError(t, h.hashPieces(4))
+		assert.Equal(t, baseline.pieceHashStorage, h.pieceHashStorage)
+		assert.Equal(t, int64(0), h.bytesProcessed.Load())
+		assert.Equal(t, [][2]int{{0, totalPieces}, {totalPieces, totalPieces}}, calls)
+	})
+
+	t.Run("invalid reused hash returns error", func(t *testing.T) {
+		h := newPieceHasher(files, pieceLen, totalPieces, &mockDisplay{})
+		h.reusablePieces = map[int][]byte{3: []byte("short")}
+		err := h.hashPieces(4)
+		require.ErrorContains(t, err, "invalid reused hash for piece 3")
+	})
+}

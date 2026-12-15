@@ -685,6 +685,11 @@ func TestShouldIgnoreDir(t *testing.T) {
 			path:       "C:\\some\\path\\@eaDir\\file",
 			wantIgnore: true,
 		},
+		{
+			name:       "should preserve unicode lowercasing for @eadir",
+			path:       "/some/path/@ead\u0130r/file",
+			wantIgnore: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -693,5 +698,25 @@ func TestShouldIgnoreDir(t *testing.T) {
 				t.Errorf("shouldIgnoreDir(%q) = %v, want %v", tt.path, got, tt.wantIgnore)
 			}
 		})
+	}
+}
+
+func TestIgnoreMatcher_EmptyIncludePreservesWhitelistBehavior(t *testing.T) {
+	matcher := newIgnoreMatcher([]string{"*.mkv"}, []string{""})
+
+	ignoreDir, err := matcher.shouldIgnore("sub", true)
+	if err != nil {
+		t.Fatalf("unexpected error for dir: %v", err)
+	}
+	if ignoreDir {
+		t.Errorf("expected dir to be traversed when includePatterns is non-empty")
+	}
+
+	ignoreFile, err := matcher.shouldIgnore("sub/movie.mkv", false)
+	if err != nil {
+		t.Fatalf("unexpected error for file: %v", err)
+	}
+	if !ignoreFile {
+		t.Errorf("expected file to be ignored when includePatterns has no matching pattern")
 	}
 }
