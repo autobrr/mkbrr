@@ -1503,3 +1503,35 @@ func TestPrepareCreateContextIgnoresDisappearedTempFile(t *testing.T) {
 	}, createTorrentOptions{})
 	require.Error(t, err)
 }
+
+func TestSlashPathLessIgnoresSeparator(t *testing.T) {
+	want := []string{
+		"Show/Season 1/E01.mkv",
+		"Show/Season 10/E01.mkv",
+		"Show/Season 2/E01.mkv",
+		"Show/Season 2/E02.mkv",
+	}
+
+	slashPaths := []string{want[2], want[1], want[3], want[0]}
+	slices.SortFunc(slashPaths, func(a, b string) int {
+		if slashPathLess(a, b, '/') {
+			return -1
+		}
+		return 1
+	})
+	assert.Equal(t, want, slashPaths)
+
+	backslashPaths := make([]string, len(want))
+	for i, p := range []string{want[2], want[1], want[3], want[0]} {
+		backslashPaths[i] = strings.ReplaceAll(p, "/", `\`)
+	}
+	slices.SortFunc(backslashPaths, func(a, b string) int {
+		if slashPathLess(a, b, '\\') {
+			return -1
+		}
+		return 1
+	})
+	for i, p := range backslashPaths {
+		assert.Equal(t, want[i], strings.ReplaceAll(p, `\`, "/"))
+	}
+}

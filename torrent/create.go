@@ -483,7 +483,7 @@ func prepareCreateContext(ctx context.Context, opts CreateOptions, internalOpts 
 		if rightPath == "" {
 			rightPath = files[j].path
 		}
-		return leftPath < rightPath
+		return slashPathLess(leftPath, rightPath, filepath.Separator)
 	})
 
 	// recalculate offsets based on the sorted file order
@@ -956,4 +956,21 @@ func newTorrentInfo(t *Torrent, path string, seasonInfo *SeasonPackInfo) *Torren
 		PieceCount: info.NumPieces(),
 		SeasonPack: seasonInfo,
 	}
+}
+
+// slashPathLess orders paths as if sep were '/', so file order and the info hash do not depend on the OS.
+func slashPathLess(a, b string, sep byte) bool {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		x, y := a[i], b[i]
+		if x == sep {
+			x = '/'
+		}
+		if y == sep {
+			y = '/'
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return len(a) < len(b)
 }
