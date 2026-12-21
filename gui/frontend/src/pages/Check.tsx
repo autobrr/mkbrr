@@ -77,6 +77,7 @@ export function CheckPage() {
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [result, setResult] = useState<VerifyResult | null>(null);
   const [error, setError] = useState('');
+  const passed = result !== null && result.completion === 100 && result.missingFiles.length === 0;
 
   // Drag-and-drop: .torrent → torrent field; everything else → content field.
   const { isDragging } = useFileDrop((paths) => {
@@ -285,10 +286,10 @@ export function CheckPage() {
 
         {/* Result */}
         {result && (
-          <Card className={result.completion >= 100 ? 'border-emerald-500' : 'border-destructive'}>
+          <Card className={passed ? 'border-emerald-500' : 'border-destructive'}>
             <CardContent className="py-4 space-y-3">
               <div className="flex items-center gap-2">
-                {result.completion >= 100 ? (
+                {passed ? (
                   <>
                     <CheckCircle className="h-5 w-5 text-emerald-500" />
                     <span className="font-medium text-emerald-600">Verification Passed</span>

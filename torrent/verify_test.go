@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Reusing the helper from hasher_test.go to create test files efficiently.
@@ -448,6 +450,27 @@ func TestVerifyData_MissingFile(t *testing.T) {
 	}
 	t.Logf("Verification result: %d/%d good, %d bad, %d missing pieces, %d missing files, %.2f%% complete",
 		result.GoodPieces, result.TotalPieces, result.BadPieces, result.MissingPieces, len(result.MissingFiles), result.Completion)
+}
+
+func TestVerifyData_MissingEmptyFileInsidePiece(t *testing.T) {
+	contentDir := t.TempDir()
+	files, _ := createTestFilesWithPattern(t, contentDir, []int64{96 << 10, 0, 32 << 10}, 64<<10)
+	torrentPath := filepath.Join(t.TempDir(), "test.torrent")
+	_, err := Create(CreateOptions{
+		Path:           contentDir,
+		OutputPath:     torrentPath,
+		PieceLengthExp: new(uint(16)),
+		Quiet:          true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(files[1].path))
+
+	result, err := VerifyData(VerifyOptions{TorrentPath: torrentPath, ContentPath: contentDir, Quiet: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Base(files[1].path)}, result.MissingFiles)
+	require.Zero(t, result.MissingPieces)
+	require.Equal(t, 2, result.GoodPieces)
+	require.InDelta(t, 100.0, result.Completion, 1e-9)
 }
 
 func TestVerifyData_MostFilesMissing(t *testing.T) {

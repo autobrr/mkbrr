@@ -257,7 +257,7 @@ func VerifyDataContext(ctx context.Context, opts VerifyOptions) (*VerificationRe
 			for _, f := range info.Files {
 				relPath := filepath.ToSlash(filepath.Join(f.Path...))
 				fileEndOffset := currentOffset + f.Length
-				if missingFileSet[relPath] {
+				if f.Length > 0 && missingFileSet[relPath] {
 					verifier.missingRanges = append(verifier.missingRanges, [2]int64{currentOffset, fileEndOffset})
 				}
 				currentOffset = fileEndOffset
