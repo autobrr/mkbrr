@@ -161,7 +161,8 @@ func (h *pieceHasher) hashPiecesContext(ctx context.Context, numWorkers int) err
 
 	h.display.ShowFiles(h.files, numWorkers)
 
-	errorsCh := make(chan error, numWorkers)
+	workCtx, cancelWork := context.WithCancelCause(ctx)
+	defer cancelWork(nil)
 
 	h.display.ShowProgress(h.numPieces)
 
@@ -187,8 +188,8 @@ func (h *pieceHasher) hashPiecesContext(ctx context.Context, numWorkers int) err
 			workerPieces = toHash[start:end]
 		}
 		wg.Go(func() {
-			if err := h.hashPieceWork(ctx, start, end, workerPieces, &completedPieces); err != nil {
-				errorsCh <- err
+			if err := h.hashPieceWork(workCtx, start, end, workerPieces, &completedPieces); err != nil {
+				cancelWork(err)
 			}
 		})
 	}
@@ -226,15 +227,12 @@ func (h *pieceHasher) hashPiecesContext(ctx context.Context, numWorkers int) err
 	wg.Wait()
 	close(stopProgress)
 	<-progressDone
-	close(errorsCh)
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for err := range errorsCh {
-		if err != nil {
-			return err
-		}
+	if err := context.Cause(workCtx); err != nil {
+		return err
 	}
 
 	h.display.FinishProgress()

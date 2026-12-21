@@ -6,6 +6,7 @@ package torrent
 import (
 	"bytes"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -734,5 +735,40 @@ func TestTorrentFileSize(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPieceHasher_StopsWorkersOnFirstError(t *testing.T) {
+	const (
+		fileSize = 256 << 20
+		pieceLen = 1 << 20
+		numFiles = 4
+	)
+	dir := t.TempDir()
+	files := make([]fileEntry, numFiles)
+	for i := range files {
+		path := filepath.Join(dir, strconv.Itoa(i))
+		if i > 0 {
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Truncate(fileSize); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files[i] = fileEntry{path: path, length: fileSize, offset: int64(i) * fileSize}
+	}
+
+	hasher := newPieceHasher(files, pieceLen, numFiles*fileSize/pieceLen, &mockDisplay{})
+	err := hasher.hashPieces(numFiles)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hashPieces error = %v, want %v", err, os.ErrNotExist)
+	}
+	if got, total := hasher.bytesProcessed.Load(), int64((numFiles-1)*fileSize); got >= total {
+		t.Errorf("workers hashed %d of %d bytes after the first error, want them to stop early", got, total)
 	}
 }
