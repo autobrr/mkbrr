@@ -53,7 +53,7 @@ The `mkbrr check` command verifies if the local files or directory match the dat
 
 By default, the command provides a summary including:
 
--   **Completion:** Percentage of pieces successfully verified against the local data.
+-   **Completion:** Percentage of all pieces in the torrent that match the local data. Pieces of missing files count as not complete.
 -   **Good pieces:** Number of pieces that match the hash in the torrent file.
 -   **Bad pieces:** Number of pieces where the local data hash does not match the torrent file.
 -   **Missing files:** Lists any files specified in the torrent that are missing locally. Files that exist but have an incorrect size will be listed with ` (size mismatch)` appended to their name.
