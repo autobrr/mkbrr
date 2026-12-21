@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Reusing the helper from hasher_test.go to create test files efficiently.
@@ -433,7 +435,6 @@ func TestVerifyData_MissingFile(t *testing.T) {
 		t.Errorf("Expected missing file '%s', got '%s'", deletedFilePathRel, result.MissingFiles[0])
 	}
 	// Present files should be fully verified as good.
-	// Missing file pieces should not count against completion.
 	expectedGoodPieces := int(numPieces) - result.MissingPieces
 	if result.GoodPieces != expectedGoodPieces {
 		t.Errorf("Expected %d good pieces (total %d minus %d missing), got %d", expectedGoodPieces, numPieces, result.MissingPieces, result.GoodPieces)
@@ -444,12 +445,72 @@ func TestVerifyData_MissingFile(t *testing.T) {
 	if result.MissingPieces == 0 {
 		t.Errorf("Expected some missing pieces due to deleted file, got 0")
 	}
-	// Completion of checkable pieces should be 100% since present files are intact
-	if result.Completion != 100.0 {
-		t.Errorf("Expected 100.0%% completion of checkable pieces, got %.2f", result.Completion)
+	if result.Completion != 75.0 {
+		t.Errorf("Expected 75.0%% completion (missing file counts as not complete), got %.2f", result.Completion)
 	}
 	t.Logf("Verification result: %d/%d good, %d bad, %d missing pieces, %d missing files, %.2f%% complete",
 		result.GoodPieces, result.TotalPieces, result.BadPieces, result.MissingPieces, len(result.MissingFiles), result.Completion)
+}
+
+func TestVerifyData_MissingEmptyFileInsidePiece(t *testing.T) {
+	contentDir := t.TempDir()
+	files, _ := createTestFilesWithPattern(t, contentDir, []int64{96 << 10, 0, 32 << 10}, 64<<10)
+	torrentPath := filepath.Join(t.TempDir(), "test.torrent")
+	_, err := Create(CreateOptions{
+		Path:           contentDir,
+		OutputPath:     torrentPath,
+		PieceLengthExp: new(uint(16)),
+		Quiet:          true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(files[1].path))
+
+	result, err := VerifyData(VerifyOptions{TorrentPath: torrentPath, ContentPath: contentDir, Quiet: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Base(files[1].path)}, result.MissingFiles)
+	require.Zero(t, result.MissingPieces)
+	require.Equal(t, 2, result.GoodPieces)
+	require.InDelta(t, 100.0, result.Completion, 1e-9)
+}
+
+func TestVerifyData_MostFilesMissing(t *testing.T) {
+	numFiles := 10
+	fileSize := int64(256 * 1024)
+	pieceLenExp := uint(16)
+	pieceLen := int64(1 << pieceLenExp)
+
+	contentDir, files, _ := createTestFilesFastForVerify(t, numFiles, fileSize, pieceLen)
+	t.Cleanup(func() { os.RemoveAll(filepath.Dir(contentDir)) })
+
+	torrentPath := filepath.Join(filepath.Dir(contentDir), "most_missing.torrent")
+	if _, err := Create(CreateOptions{
+		Path:           contentDir,
+		OutputPath:     torrentPath,
+		PieceLengthExp: &pieceLenExp,
+		NoCreator:      true,
+		NoDate:         true,
+	}); err != nil {
+		t.Fatalf("Failed to create test torrent file: %v", err)
+	}
+
+	for _, f := range files[1:] {
+		if err := os.Remove(f.path); err != nil {
+			t.Fatalf("Failed to delete test file %s: %v", f.path, err)
+		}
+	}
+
+	result, err := VerifyData(VerifyOptions{TorrentPath: torrentPath, ContentPath: contentDir})
+	if err != nil {
+		t.Fatalf("VerifyData failed unexpectedly: %v", err)
+	}
+
+	if result.TotalPieces != 40 || result.GoodPieces != 4 || result.MissingPieces != 36 {
+		t.Fatalf("Expected 4 good and 36 missing of 40 pieces, got %d good and %d missing of %d",
+			result.GoodPieces, result.MissingPieces, result.TotalPieces)
+	}
+	if result.Completion != 10.0 {
+		t.Errorf("Expected 10.0%% completion, got %.2f", result.Completion)
+	}
 }
 
 func TestVerifyData_SizeMismatch(t *testing.T) {
@@ -521,9 +582,9 @@ func TestVerifyData_SizeMismatch(t *testing.T) {
 	if result.MissingPieces == 0 {
 		t.Errorf("Expected some missing pieces due to size mismatch, got 0")
 	}
-	// Completion of checkable pieces should be 100% since present files are intact
-	if result.Completion != 100.0 {
-		t.Errorf("Expected 100.0%% completion of checkable pieces, got %.2f", result.Completion)
+	expectedCompletion := float64(expectedGoodPieces) / float64(numPieces) * 100.0
+	if result.Completion != expectedCompletion {
+		t.Errorf("Expected %.2f%% completion, got %.2f", expectedCompletion, result.Completion)
 	}
 	t.Logf("Verification result: %d/%d good, %d bad, %d missing pieces, %d missing/mismatched files, %.2f%% complete",
 		result.GoodPieces, result.TotalPieces, result.BadPieces, result.MissingPieces, len(result.MissingFiles), result.Completion)
@@ -620,8 +681,8 @@ func TestVerifyData_BoundaryPiece(t *testing.T) {
 	if result.MissingPieces != 2 {
 		t.Errorf("Expected 2 missing pieces (boundary pieces 1 and 2), got %d", result.MissingPieces)
 	}
-	if result.Completion != 100.0 {
-		t.Errorf("Expected 100.0%% completion of checkable pieces, got %.2f", result.Completion)
+	if result.Completion != 50.0 {
+		t.Errorf("Expected 50.0%% completion, got %.2f", result.Completion)
 	}
 
 	// Now corrupt file_2.dat (present file after the gap) to verify corruption is still detected.
@@ -653,8 +714,8 @@ func TestVerifyData_BoundaryPiece(t *testing.T) {
 	if result2.MissingPieces != 2 {
 		t.Errorf("After corruption: expected 2 missing pieces, got %d", result2.MissingPieces)
 	}
-	if result2.Completion >= 100.0 {
-		t.Errorf("After corruption: expected completion < 100%%, got %.2f", result2.Completion)
+	if result2.Completion != 25.0 {
+		t.Errorf("After corruption: expected 25.0%% completion, got %.2f", result2.Completion)
 	}
 	t.Logf("Boundary test: %d/%d good, %d bad, %d missing, %.2f%% complete",
 		result2.GoodPieces, result2.TotalPieces, result2.BadPieces, result2.MissingPieces, result2.Completion)

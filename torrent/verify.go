@@ -257,7 +257,7 @@ func VerifyDataContext(ctx context.Context, opts VerifyOptions) (*VerificationRe
 			for _, f := range info.Files {
 				relPath := filepath.ToSlash(filepath.Join(f.Path...))
 				fileEndOffset := currentOffset + f.Length
-				if missingFileSet[relPath] {
+				if f.Length > 0 && missingFileSet[relPath] {
 					verifier.missingRanges = append(verifier.missingRanges, [2]int64{currentOffset, fileEndOffset})
 				}
 				currentOffset = fileEndOffset
@@ -279,16 +279,12 @@ func VerifyDataContext(ctx context.Context, opts VerifyOptions) (*VerificationRe
 		GoodPieces:      int(verifier.goodPieces.Load()),
 		BadPieces:       int(verifier.badPieces.Load()),
 		MissingPieces:   int(verifier.missingPieces.Load()),
-		Completion:      0.0, // Will be calculated below
 		BadPieceIndices: verifier.badPieceIndices,
 		MissingFiles:    verifier.missingFiles,
 	}
 
-	// Final calculation of completion percentage based on pieces that could be checked
-	checkablePieces := result.TotalPieces - result.MissingPieces
-	if checkablePieces > 0 {
-		// Base completion on pieces that were actually checked (good / checkable)
-		result.Completion = (float64(result.GoodPieces) / float64(checkablePieces)) * 100.0
+	if result.TotalPieces > 0 {
+		result.Completion = float64(result.GoodPieces) / float64(result.TotalPieces) * 100.0
 	}
 
 	return result, nil
