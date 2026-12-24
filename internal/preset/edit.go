@@ -54,8 +54,12 @@ func editConfig(existing []byte, config *Config) ([]byte, error) {
 	if err := yaml.Unmarshal(existing, &doc); err != nil {
 		return nil, err
 	}
-	if len(doc.Content) == 0 {
-		return yaml.Marshal(config)
+	if len(doc.Content) == 0 { // only comments, or nothing
+		data, err := yaml.Marshal(config)
+		if comments := bytes.TrimSpace(existing); len(comments) > 0 {
+			data = slices.Concat(comments, []byte("\n"), data)
+		}
+		return data, err
 	}
 	root := doc.Content[0]
 	indent := indentOf(root)
@@ -68,7 +72,7 @@ func editConfig(existing []byte, config *Config) ([]byte, error) {
 		setKey(root, "version", &version)
 	}
 
-	if i := keyIndex(root, "presets"); i < 0 || root.Content[i+1].Kind != yaml.MappingNode {
+	if keyIndex(root, "presets") < 0 {
 		setKey(root, "presets", &yaml.Node{Kind: yaml.MappingNode})
 	}
 	presets := root.Content[keyIndex(root, "presets")+1]
@@ -90,7 +94,9 @@ func editConfig(existing []byte, config *Config) ([]byte, error) {
 		if err := editOptions(presets.Content[i+1], current.Presets[name], config.Presets[name]); err != nil {
 			return nil, err
 		}
+		moveLineComment(presets.Content[i], presets.Content[i+1])
 	}
+	moveLineComment(root.Content[keyIndex(root, "presets")], presets)
 
 	var out bytes.Buffer
 	encoder := yaml.NewEncoder(&out)
@@ -137,6 +143,9 @@ func keyIndex(mapping *yaml.Node, key string) int {
 
 // setKey keeps the comments and the quotes of the value that it replaces.
 func setKey(mapping *yaml.Node, key string, value *yaml.Node) {
+	if mapping.Tag == "!!null" {
+		mapping.Kind, mapping.Tag, mapping.Value = yaml.MappingNode, "!!map", ""
+	}
 	i := keyIndex(mapping, key)
 	if i < 0 {
 		name := &yaml.Node{}
@@ -156,7 +165,8 @@ func setKey(mapping *yaml.Node, key string, value *yaml.Node) {
 		}
 	}
 	if n := len(old.Content); n > 0 && !slices.Contains(value.Content, old.Content[n-1]) {
-		addFootComment(mapping.Content[i], old.Content[n-1].FootComment)
+		name := mapping.Content[i]
+		name.FootComment = joinComments(name.FootComment, old.Content[n-1].FootComment)
 	}
 	mapping.Content[i+1] = value
 }
@@ -166,20 +176,34 @@ func removeKey(mapping *yaml.Node, key string) {
 	if i < 0 {
 		return
 	}
-	if i > 0 {
-		previous, value := mapping.Content[i-2], mapping.Content[i+1]
-		addFootComment(previous, mapping.Content[i].FootComment)
-		if n := len(value.Content); value.Kind == yaml.SequenceNode && n > 0 {
-			addFootComment(previous, value.Content[n-1].FootComment)
-		}
+	comment := mapping.Content[i].FootComment
+	if value := mapping.Content[i+1]; value.Kind == yaml.SequenceNode && len(value.Content) > 0 {
+		comment = joinComments(comment, value.Content[len(value.Content)-1].FootComment)
+	}
+	switch {
+	case i > 0:
+		previous := mapping.Content[i-2]
+		previous.FootComment = joinComments(previous.FootComment, comment)
+	case len(mapping.Content) > 2:
+		next := mapping.Content[2]
+		next.HeadComment = joinComments(comment, next.HeadComment)
+	default:
+		mapping.FootComment = joinComments(mapping.FootComment, comment)
 	}
 	mapping.Content = slices.Delete(mapping.Content, i, i+2)
 }
 
+// The comment of "name: null # comment" stays on that line when name gets keys.
+func moveLineComment(key, value *yaml.Node) {
+	if value.Kind == yaml.MappingNode && value.Style&yaml.FlowStyle == 0 && len(value.Content) > 0 && value.LineComment != "" {
+		key.LineComment, value.LineComment = value.LineComment, ""
+	}
+}
+
 // yaml.v3 attaches a comment at the end of a block to the last key or list item,
 // so the comment must move when that key or item goes.
-func addFootComment(key *yaml.Node, comment string) {
-	key.FootComment = strings.Trim(key.FootComment+"\n"+comment, "\n")
+func joinComments(first, second string) string {
+	return strings.Trim(first+"\n"+second, "\n")
 }
 
 func isUnset(n *yaml.Node) bool {

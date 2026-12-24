@@ -356,6 +356,55 @@ func TestSaveKeepsComments(t *testing.T) {
 	}
 }
 
+func TestSaveKeepsCommentsAtTheEdges(t *testing.T) {
+	setSource := func(c *Config) { c.Presets["a"] = Options{Source: "A"} }
+	clearTrackers := func(c *Config) {
+		p := c.Presets["a"]
+		p.Trackers = nil
+		c.Presets["a"] = p
+	}
+
+	tests := []struct {
+		name, file string
+		edit       func(c *Config)
+		want       string
+	}{
+		{
+			"null preset", "version: 1\npresets:\n  a: null # note\n  b:\n    source: B # b\n", setSource,
+			"version: 1\npresets:\n  a: # note\n    source: A\n  b:\n    source: B # b\n",
+		},
+		{
+			"null presets", "# mine\nversion: 1\npresets: # list\n", setSource,
+			"# mine\nversion: 1\npresets: # list\n    a:\n        source: A\n",
+		},
+		{
+			"empty map", "version: 1\npresets: {} # list\n", setSource,
+			"version: 1\npresets: # list\n    a:\n        source: A\n",
+		},
+		{
+			"first key", "version: 1\npresets:\n  a:\n    trackers:\n      - x\n    # workers: 1\n\n    source: S\n", clearTrackers,
+			"version: 1\npresets:\n  a:\n    # workers: 1\n    source: S\n",
+		},
+		{
+			"only key", "version: 1\npresets:\n  a:\n    trackers:\n      - x\n    # workers: 1\n", clearTrackers,
+			"version: 1\npresets:\n  a: {}\n  # workers: 1\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := saveEdited(t, tt.file, tt.edit); got != tt.want {
+				t.Errorf("saved file:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
+
+	for _, file := range []string{"# mine", "# mine\n"} {
+		if got := saveEdited(t, file, setSource); !strings.HasPrefix(got, "# mine\n") {
+			t.Errorf("a file with only %q lost it:\n%s", file, got)
+		}
+	}
+}
+
 // Whatever the file looks like, the saved values are the ones that the caller sent.
 func TestSaveKeepsValues(t *testing.T) {
 	files := map[string]string{
