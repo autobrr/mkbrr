@@ -7,10 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestOutputDirMerging(t *testing.T) {
@@ -276,4 +279,200 @@ func TestPresetValuesLeavesAbsentKeysUnset(t *testing.T) {
 	assert.Nil(t, values.NoDate)
 	assert.Equal(t, new(false), values.NoCreator)
 	assert.Equal(t, "SRC", values.Source)
+}
+
+const commentedPresets = `# my presets
+version: 1
+
+# for every tracker
+default:
+  private: true # keep it
+
+presets:
+  # movies
+  zeta:
+    source: "ZETA" # as the rules ask
+    trackers:
+      # main
+      - "https://zeta.example/announce"
+      - "https://backup.example/announce" # slow
+    exclude_patterns: # no samples
+      - "*sample*"
+    # workers: 1
+
+  # series
+  alpha:
+    private: false # public tracker
+    source: ALPHA
+    unknown_key: 1
+`
+
+func TestSaveKeepsComments(t *testing.T) {
+	// yaml.v3 does not keep blank lines.
+	base := strings.ReplaceAll(commentedPresets, "\n\n", "\n")
+	beforeZeta, _, _ := strings.Cut(base, "  # movies")
+	_, alpha, _ := strings.Cut(base, "  # series")
+
+	tests := []struct {
+		name string
+		edit func(c *Config)
+		want string
+	}{
+		{"no change", func(*Config) {}, base},
+		{"change values", func(c *Config) {
+			p := c.Presets["zeta"]
+			p.Source = "NEW"
+			p.Trackers = []string{"https://new.example/announce", "https://backup.example/announce"}
+			p.NoDate = new(false)
+			c.Presets["zeta"] = p
+		}, strings.NewReplacer(
+			`"ZETA" #`, `"NEW" #`,
+			"      # main\n      - \"https://zeta.example/announce\"\n", "      - https://new.example/announce\n",
+			"    # workers: 1\n", "    # workers: 1\n\n    no_date: false\n",
+		).Replace(base)},
+		{"clear the last key", func(c *Config) {
+			p := c.Presets["zeta"]
+			p.ExcludePatterns = []string{}
+			c.Presets["zeta"] = p
+		}, strings.Replace(base, "    exclude_patterns: # no samples\n      - \"*sample*\"\n", "", 1)},
+		{"change the last list", func(c *Config) {
+			p := c.Presets["zeta"]
+			p.ExcludePatterns = []string{"*.nfo"}
+			c.Presets["zeta"] = p
+		}, strings.Replace(base, `"*sample*"`, `'*.nfo'`, 1)},
+		{"add a preset", func(c *Config) {
+			c.Presets["beta"] = Options{Source: "BETA", Trackers: []string{"https://beta.example/announce"}}
+		}, base + "  beta:\n    source: BETA\n    trackers:\n      - https://beta.example/announce\n"},
+		{"delete a preset", func(c *Config) {
+			delete(c.Presets, "zeta")
+		}, beforeZeta + "  # series" + alpha},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := saveEdited(t, commentedPresets, tt.edit); got != tt.want {
+				t.Errorf("saved file:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSaveKeepsCommentsAtTheEdges(t *testing.T) {
+	setSource := func(c *Config) { c.Presets["a"] = Options{Source: "A"} }
+	clearTrackers := func(c *Config) {
+		p := c.Presets["a"]
+		p.Trackers = nil
+		c.Presets["a"] = p
+	}
+
+	tests := []struct {
+		name, file string
+		edit       func(c *Config)
+		want       string
+	}{
+		{
+			"null preset", "version: 1\npresets:\n  a: null # note\n  b:\n    source: B # b\n", setSource,
+			"version: 1\npresets:\n  a: # note\n    source: A\n  b:\n    source: B # b\n",
+		},
+		{
+			"null presets", "# mine\nversion: 1\npresets: # list\n", setSource,
+			"# mine\nversion: 1\npresets: # list\n    a:\n        source: A\n",
+		},
+		{
+			"empty map", "version: 1\npresets: {} # list\n", setSource,
+			"version: 1\npresets: # list\n    a:\n        source: A\n",
+		},
+		{
+			"first key", "version: 1\npresets:\n  a:\n    trackers:\n      - x\n    # workers: 1\n\n    source: S\n", clearTrackers,
+			"version: 1\npresets:\n  a:\n    # workers: 1\n    source: S\n",
+		},
+		{
+			"only key", "version: 1\npresets:\n  a:\n    trackers:\n      - x\n    # workers: 1\n", clearTrackers,
+			"version: 1\npresets:\n  a: {}\n  # workers: 1\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := saveEdited(t, tt.file, tt.edit); got != tt.want {
+				t.Errorf("saved file:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
+
+	for _, file := range []string{"# mine", "# mine\n"} {
+		if got := saveEdited(t, file, setSource); !strings.HasPrefix(got, "# mine\n") {
+			t.Errorf("a file with only %q lost it:\n%s", file, got)
+		}
+	}
+}
+
+// Whatever the file looks like, the saved values are the ones that the caller sent.
+func TestSaveKeepsValues(t *testing.T) {
+	files := map[string]string{
+		"empty":           "",
+		"no version":      "presets:\n  a:\n    source: A\n",
+		"no presets":      "# mine\nversion: 1\n",
+		"null presets":    "version: 1\npresets:\n",
+		"empty map":       "version: 1\npresets: {}\n",
+		"null preset":     "version: 1\npresets:\n  a:\n",
+		"flow style":      "version: 1\npresets: {a: {source: A, workers: 2}, b: {source: B}}\n",
+		"numeric name":    "version: 1\npresets:\n  123:\n    source: N\n",
+		"shared preset":   "version: 1\npresets:\n  a: &a\n    source: A\n  b: *a\n",
+		"merge key":       "version: 1\npresets:\n  a: &a\n    source: A\n    workers: 2\n  b:\n    <<: *a\n",
+		"written by Save": "",
+	}
+	edits := map[string]func(c *Config){
+		"none": func(*Config) {},
+		"add": func(c *Config) {
+			c.Presets["true"] = Options{Source: "yes", Comment: "a: b # c\nd", PieceLength: 20}
+		},
+		"change": func(c *Config) {
+			c.Presets["a"] = Options{Source: "123", Private: new(false)}
+		},
+		"delete": func(c *Config) { delete(c.Presets, "a") },
+	}
+	for fileName, file := range files {
+		if fileName == "written by Save" {
+			data, err := yaml.Marshal(&Config{Version: 1, Presets: map[string]Options{"a": {Source: "A"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			file = string(data)
+		}
+		for editName, edit := range edits {
+			t.Run(fileName+"/"+editName, func(t *testing.T) {
+				var want []byte
+				saved := saveEdited(t, file, func(c *Config) {
+					edit(c)
+					var err error
+					if want, err = yaml.Marshal(c); err != nil {
+						t.Fatal(err)
+					}
+				})
+				if !sameConfig([]byte(saved), want) {
+					t.Errorf("saved file:\n%s\nwant the values of:\n%s", saved, want)
+				}
+			})
+		}
+	}
+}
+
+func saveEdited(t *testing.T, file string, edit func(c *Config)) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "presets.yaml")
+	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := LoadOrCreate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit(config)
+	if err := Save(path, config); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(saved)
 }

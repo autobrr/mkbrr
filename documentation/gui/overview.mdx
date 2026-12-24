@@ -103,6 +103,8 @@ The Settings page allows you to:
 
 The preset editor has a control for each [preset](/features/presets) setting. A preset that you save in the GUI loads with the same values in the CLI.
 
+When you save or delete a preset, the comments, the key order, and the other presets in the file stay. Blank lines are not kept. If you rename a preset, the comments inside it are lost. If a change concerns a preset that uses YAML aliases or merge keys, mkbrr can write the whole file again, without its comments.
+
 | Section | Settings |
 |---------|----------|
 | Main | Name, source, comment, private, no date, no creator, trackers, web seeds, output directory |

@@ -125,7 +125,8 @@ func LoadOrCreate(configPath string) (*Config, error) {
 	return &config, nil
 }
 
-// Save saves the config to a YAML file
+// Save saves the config to a YAML file. In a file that exists, it edits only the
+// presets that differ from config, so comments and key order stay.
 func Save(configPath string, config *Config) error {
 	// Ensure directory exists
 	dir := filepath.Dir(configPath)
@@ -136,8 +137,7 @@ func Save(configPath string, config *Config) error {
 		return fmt.Errorf("could not secure config directory: %w", err)
 	}
 
-	// Marshal to YAML
-	data, err := yaml.Marshal(config)
+	data, err := encodeConfig(configPath, config)
 	if err != nil {
 		return fmt.Errorf("could not marshal config: %w", err)
 	}
