@@ -4,8 +4,6 @@ import {main} from '../models';
 import {torrent} from '../models';
 import {preset} from '../models';
 
-export function CreatePresetFile():Promise<string>;
-
 export function CreateTorrent(arg1:main.CreateRequest):Promise<main.TorrentResult>;
 
 export function DeletePreset(arg1:string):Promise<void>;

@@ -39,7 +39,6 @@ import {
   GetPieceLengthRange,
   SavePreset,
   DeletePreset,
-  CreatePresetFile,
   SelectPath,
 } from '../../wailsjs/go/main/App';
 import { main, preset, torrent } from '../../wailsjs/go/models';
@@ -287,17 +286,7 @@ export function SettingsPage() {
     }
   };
 
-  const handleNewPreset = async () => {
-    // Ensure preset file exists
-    if (!presetPath) {
-      try {
-        const path = await CreatePresetFile();
-        setPresetPath(path);
-      } catch (e) {
-        toast.error('Failed to create preset file: ' + String(e));
-        // Still allow opening the dialog - save will create the file
-      }
-    }
+  const handleNewPreset = () => {
     setFormData(emptyFormData);
     setIsEditing(false);
     setOriginalName(null);
