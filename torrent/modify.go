@@ -456,12 +456,20 @@ func indexModifyInput(last map[string]int, path string, index int) {
 			return
 		}
 		seen[resolved] = true
-		if !filepath.IsAbs(target) {
-			dir, _ := filepath.Split(path)
-			target = dir + target
-		}
-		path = target
+		path = modifyLinkTarget(resolved, target)
 	}
+}
+
+func modifyLinkTarget(link, target string) string {
+	if filepath.VolumeName(target) != "" {
+		return target
+	}
+	// A rooted Windows target without a drive uses the link's volume.
+	if len(target) > 0 && os.IsPathSeparator(target[0]) {
+		return filepath.VolumeName(link) + target
+	}
+	dir, _ := filepath.Split(link)
+	return dir + target
 }
 
 func resolveModifyPath(path string) string {
