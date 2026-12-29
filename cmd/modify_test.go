@@ -117,6 +117,21 @@ func TestModifyOutputPath(t *testing.T) {
 		})
 	}
 
+	t.Run("cannot inspect destination", func(t *testing.T) {
+		output := filepath.Join(dir, "loop")
+		if err := os.Symlink(output, output); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_, statErr := os.Stat(output)
+		var pathErr *os.PathError
+		require.ErrorAs(t, statErr, &pathErr)
+
+		_, _, err := runModifyCommand(t, input, "--comment", "new comment", "-o", output, "--quiet")
+
+		require.ErrorIs(t, err, pathErr.Err)
+		assert.NoFileExists(t, output+".torrent")
+	})
+
 	t.Run("input without extension", func(t *testing.T) {
 		source, _, _ := writeModifyFixture(t)
 		src := filepath.Join(dir, "source")

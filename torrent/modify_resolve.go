@@ -4,7 +4,11 @@
 package torrent
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/autobrr/mkbrr/internal/preset"
 )
@@ -61,11 +65,42 @@ func ResolveModify(opts ModifyOptions) (ModifyResolution, error) {
 	if err := opts.validate(); err != nil {
 		return ModifyResolution{}, err
 	}
+	plan, err := planModify(opts)
+	return plan.ModifyResolution, err
+}
+
+type modifyPlan struct {
+	ModifyResolution
+	outputPattern string
+	outputFile    string
+}
+
+func planModify(opts ModifyOptions) (modifyPlan, error) {
 	p, err := loadModifyPreset(opts)
 	if err != nil {
-		return ModifyResolution{}, err
+		return modifyPlan{}, err
 	}
-	return resolveModify(opts, p), nil
+	plan := modifyPlan{ModifyResolution: resolveModify(opts, p)}
+	output := opts.OutputPattern
+	if opts.OutputDir != "" || !filepath.IsAbs(output) {
+		plan.outputPattern = output
+		return plan, nil
+	}
+
+	info, err := os.Stat(output)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return modifyPlan{}, fmt.Errorf("could not inspect output: %w", err)
+	}
+	dir := output
+	if !os.IsPathSeparator(output[len(output)-1]) && (err != nil || !info.IsDir()) {
+		dir = filepath.Dir(output)
+		plan.outputFile = output
+		if !strings.HasSuffix(output, ".torrent") {
+			plan.outputFile += ".torrent"
+		}
+	}
+	plan.OutputDir = valueSetting(dir, "")
+	return plan, nil
 }
 
 func loadModifyPreset(opts ModifyOptions) (*preset.Options, error) {

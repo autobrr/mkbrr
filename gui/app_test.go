@@ -466,6 +466,21 @@ func TestResolveModifyMatchesModifyTorrent(t *testing.T) {
 			wantOutputDir: "typed",
 		},
 		{
+			name:          "absolute output file overrides preset directory",
+			presetYAML:    "{comment: preset, output_dir: OUTDIR}",
+			settings:      torrent.ModifySettings{OutputPattern: "exports/edited.torrent"},
+			wantOrigins:   map[string]torrent.Origin{"output dir": torrent.OriginOverride},
+			wantOutputDir: "exports",
+			wantSameHash:  true,
+		},
+		{
+			name:          "absolute output directory overrides the default",
+			settings:      torrent.ModifySettings{OutputPattern: "Movie", Comment: new("edited")},
+			wantOrigins:   map[string]torrent.Origin{"output dir": torrent.OriginOverride},
+			wantOutputDir: "Movie",
+			wantSameHash:  true,
+		},
+		{
 			name:       "typed clears",
 			presetYAML: "{source: PRESET, comment: preset, private: true, entropy: true}",
 			settings: torrent.ModifySettings{
@@ -499,6 +514,9 @@ func TestResolveModifyMatchesModifyTorrent(t *testing.T) {
 			original, originalHash := readModified(t, torrentPath)
 
 			req := ModifyRequest{TorrentPath: torrentPath, ModifySettings: tt.settings}
+			if req.OutputPattern != "" {
+				req.OutputPattern = filepath.Join(dir, req.OutputPattern)
+			}
 			if req.OutputDir == "TYPEDDIR" {
 				req.OutputDir = filepath.Join(dir, "typed")
 			}

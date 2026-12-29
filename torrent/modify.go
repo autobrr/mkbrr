@@ -124,13 +124,13 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 		return result, result.Error
 	}
 
-	presetOpts, err := loadModifyPreset(opts)
+	plan, err := planModify(opts)
 	if err != nil {
 		result.Error = err
 		return result, result.Error
 	}
 
-	return modifyLoadedTorrent(path, mi, opts, resolveModify(opts, presetOpts))
+	return modifyLoadedTorrent(path, mi, opts, plan)
 }
 
 type preparedModify struct {
@@ -141,7 +141,7 @@ type preparedModify struct {
 	needsSave bool
 }
 
-func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution ModifyResolution) preparedModify {
+func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution modifyPlan) preparedModify {
 	result := &Result{
 		Path: path,
 	}
@@ -179,33 +179,23 @@ func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyO
 		return preparedModify{result: result}
 	}
 
-	outPath, outputDir := modifyOutputPath(path, originalMetaInfoName, opts, resolution)
-	result.OutputPath = outPath
+	result.OutputPath = modifyOutputPath(path, originalMetaInfoName, opts, resolution)
 
 	return preparedModify{
 		result:    result,
 		mi:        mi,
-		outPath:   outPath,
-		outputDir: outputDir,
+		outPath:   result.OutputPath,
+		outputDir: resolution.OutputDir.Value,
 		needsSave: true,
 	}
 }
 
-func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution ModifyResolution) (string, string) {
-	dir := resolution.OutputDir.Value
-	output := opts.OutputPattern
-	if opts.OutputDir == "" && filepath.IsAbs(output) {
-		parent, file := filepath.Split(output)
-		if info, err := os.Stat(output); file != "" && (err != nil || !info.IsDir()) {
-			if !strings.HasSuffix(output, ".torrent") {
-				output += ".torrent"
-			}
-			return output, parent
-		}
-		dir, output = output, ""
+func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution modifyPlan) string {
+	if resolution.outputFile != "" {
+		return resolution.outputFile
 	}
 
-	if output == "" && originalName != "" {
+	if resolution.outputPattern == "" && originalName != "" {
 		path = originalName + ".torrent"
 	}
 	var tracker string
@@ -213,7 +203,7 @@ func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution 
 		tracker = opts.TrackerURLs[0]
 	}
 	name := cmp.Or(opts.Name, originalName)
-	return preset.GenerateOutputPath(path, dir, opts.PresetName, output, tracker, name, resolution.SkipPrefix.Value), dir
+	return preset.GenerateOutputPath(path, resolution.OutputDir.Value, opts.PresetName, resolution.outputPattern, tracker, name, resolution.SkipPrefix.Value)
 }
 
 func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) error {
@@ -239,7 +229,7 @@ func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) er
 	return nil
 }
 
-func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution ModifyResolution) (*Result, error) {
+func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution modifyPlan) (*Result, error) {
 	p := prepareModifyLoadedTorrent(path, mi, opts, resolution)
 	if p.result.Error != nil {
 		return p.result, p.result.Error
@@ -265,11 +255,10 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		return nil, err
 	}
 
-	presetOpts, err := loadModifyPreset(opts)
+	resolution, err := planModify(opts)
 	if err != nil {
 		return nil, err
 	}
-	resolution := resolveModify(opts, presetOpts)
 
 	modifySequential := func(path string, ensureOutputDir func(string) error) *Result {
 		mi, err := metainfo.LoadFromFile(path)
