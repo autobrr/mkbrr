@@ -1455,6 +1455,32 @@ presets:
 		require.Error(t, err)
 	})
 
+	t.Run("output replaces the target of a later file symlink", func(t *testing.T) {
+		first, later := makeTorrent("before"), makeTorrent("target")
+		alias := filepath.Join(inDir, "alias.torrent")
+		if err := os.Symlink(filepath.Base(later), alias); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create file symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: later}}
+		results, err := ProcessTorrents([]string{first, alias}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+
+		got, err := LoadFromFile(later)
+		require.NoError(t, err)
+		info, err := got.UnmarshalInfo()
+		require.NoError(t, err)
+		assert.Equal(t, "before", info.Name)
+	})
+
 	t.Run("output aliases a later input through a symlink and parent segment", func(t *testing.T) {
 		first, later := makeTorrent("first"), makeTorrent("later")
 		// Windows removes link/.. before following link. Unix follows link first.

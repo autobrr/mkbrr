@@ -346,7 +346,7 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		// Fall back to sequential execution for this batch when an earlier output overwrites a later input path.
 		lastInputIndex := make(map[string]int, len(batchPaths))
 		for i, path := range batchPaths {
-			lastInputIndex[normalizeModifyPath(path)] = i
+			indexModifyInput(lastInputIndex, path, i)
 		}
 		overlapsLaterInput := false
 		for i, p := range prepared {
@@ -445,8 +445,30 @@ func absoluteModifyPath(path string) string {
 	return path
 }
 
-func normalizeModifyPath(path string) string {
+func indexModifyInput(last map[string]int, path string, index int) {
+	// A read follows file symlinks. A write can replace any link in the chain or its target.
+	seen := make(map[string]bool)
+	for {
+		resolved := resolveModifyPath(path)
+		last[strings.ToLower(pathKey(resolved))] = index
+		target, err := os.Readlink(path)
+		if err != nil || seen[resolved] {
+			return
+		}
+		seen[resolved] = true
+		if !filepath.IsAbs(target) {
+			dir, _ := filepath.Split(path)
+			target = dir + target
+		}
+		path = target
+	}
+}
+
+func resolveModifyPath(path string) string {
 	dir, file := filepath.Split(absoluteModifyPath(path))
-	resolved := filepath.Join(resolveExistingDir(outputFolderName(dir)), file)
-	return strings.ToLower(pathKey(resolved))
+	return filepath.Join(resolveExistingDir(outputFolderName(dir)), file)
+}
+
+func normalizeModifyPath(path string) string {
+	return strings.ToLower(pathKey(resolveModifyPath(path)))
 }
