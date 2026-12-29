@@ -52,6 +52,30 @@ func TestModifyAbsoluteOutputThroughSymlink(t *testing.T) {
 		assert.NoDirExists(t, filepath.Join(dir, "new"))
 	})
 
+	t.Run("missing parent before a directory symlink", func(t *testing.T) {
+		out := dir + "/missing/../link/../nested/edited"
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: out}}
+		_, err := ModifyTorrent(in, opts)
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(realDir, "nested", "edited.torrent"))
+		assert.NoDirExists(t, filepath.Join(dir, "nested"))
+	})
+
+	t.Run("missing parent before an alias of a later input", func(t *testing.T) {
+		laterDir := filepath.Join(realDir, "later")
+		require.NoError(t, os.Mkdir(laterDir, 0o755))
+		later := writeTrackerTorrent(t, laterDir, "", nil, nil)
+		out := dir + "/absent/../link/../later/in.torrent"
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: out}}
+		results, err := ProcessTorrents([]string{in, later}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+
 	t.Run("existing directory", func(t *testing.T) {
 		require.NoError(t, os.Mkdir(filepath.Join(realDir, "out"), 0o755))
 		require.NoError(t, os.Mkdir(filepath.Join(dir, "out"), 0o755))

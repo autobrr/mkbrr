@@ -137,7 +137,6 @@ type preparedModify struct {
 	result    *Result
 	mi        *metainfo.MetaInfo
 	outPath   string
-	outputDir string
 	needsSave bool
 }
 
@@ -185,7 +184,6 @@ func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyO
 		result:    result,
 		mi:        mi,
 		outPath:   result.OutputPath,
-		outputDir: resolution.OutputDir.Value,
 		needsSave: true,
 	}
 }
@@ -215,18 +213,25 @@ func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution 
 	return out
 }
 
-func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) error {
-	if p.outputDir != "" {
-		var err error
-		if ensureOutputDir != nil {
-			err = ensureOutputDir(p.outputDir)
-		} else {
-			err = os.MkdirAll(p.outputDir, 0o755)
+func makeModifyOutputDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	// A missing prefix before /../ can hide a directory symlink from MkdirAll's initial Stat.
+	if filepath.Separator == '/' {
+		if i := strings.LastIndex(dir, "/../"); i > 0 {
+			if err := makeModifyOutputDir(dir[:i]); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			p.result.Error = fmt.Errorf("could not create output directory: %w", err)
-			return p.result.Error
-		}
+	}
+	return os.MkdirAll(dir, 0o755)
+}
+
+func savePreparedModify(p preparedModify, dirErr error) error {
+	if dirErr != nil {
+		p.result.Error = fmt.Errorf("could not create output directory: %w", dirErr)
+		return p.result.Error
 	}
 
 	if err := writeTorrentOutput(p.outPath, 0o666, true, p.mi.Write); err != nil {
@@ -246,7 +251,7 @@ func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions,
 	if !p.needsSave {
 		return p.result, nil
 	}
-	if err := savePreparedModify(p, nil); err != nil {
+	if err := savePreparedModify(p, makeModifyOutputDir(resolution.OutputDir.Value)); err != nil {
 		return p.result, err
 	}
 	return p.result, nil
@@ -269,7 +274,10 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		return nil, err
 	}
 
-	modifySequential := func(path string, ensureOutputDir func(string) error) *Result {
+	ensureOutputDir := sync.OnceValue(func() error {
+		return makeModifyOutputDir(resolution.OutputDir.Value)
+	})
+	modifySequential := func(path string) *Result {
 		mi, err := metainfo.LoadFromFile(path)
 		if err != nil {
 			return &Result{
@@ -279,24 +287,13 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		}
 		p := prepareModifyLoadedTorrent(path, mi, opts, resolution)
 		if p.result.Error == nil && p.needsSave {
-			_ = savePreparedModify(p, ensureOutputDir)
+			_ = savePreparedModify(p, ensureOutputDir())
 		}
 		return p.result
 	}
 
 	if len(paths) == 1 {
-		return []*Result{modifySequential(paths[0], nil)}, nil
-	}
-
-	var (
-		mkdirOnce sync.Once
-		mkdirErr  error
-	)
-	ensureOutputDir := func(dir string) error {
-		mkdirOnce.Do(func() {
-			mkdirErr = os.MkdirAll(dir, 0o755)
-		})
-		return mkdirErr
+		return []*Result{modifySequential(paths[0])}, nil
 	}
 
 	results := make([]*Result, len(paths))
@@ -337,6 +334,15 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		}
 		wg.Wait()
 
+		// A newly created parent can expose a symlink that aliases a later input.
+		var dirErr error
+		for _, p := range prepared {
+			if p.needsSave {
+				dirErr = ensureOutputDir()
+				break
+			}
+		}
+
 		// Fall back to sequential execution for this batch when an earlier output overwrites a later input path.
 		lastInputIndex := make(map[string]int, len(batchPaths))
 		for i, path := range batchPaths {
@@ -354,7 +360,7 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		}
 		if overlapsLaterInput {
 			for i, path := range batchPaths {
-				results[batchStart+i] = modifySequential(path, ensureOutputDir)
+				results[batchStart+i] = modifySequential(path)
 			}
 			continue
 		}
@@ -391,7 +397,7 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 						return
 					}
 					for i := range writeGroups[idx] {
-						_ = savePreparedModify(writeGroups[idx][i], ensureOutputDir)
+						_ = savePreparedModify(writeGroups[idx][i], dirErr)
 						writeGroups[idx][i].mi = nil
 					}
 				}
