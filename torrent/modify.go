@@ -424,6 +424,12 @@ func resolveExistingDir(dir string) string {
 }
 
 func normalizeModifyPath(path string) string {
+	// Resolve a symlinked PWD with the path, before filepath.Abs can clean link/.. on Unix.
+	if filepath.Separator == '/' && !filepath.IsAbs(path) {
+		if wd, err := os.Getwd(); err == nil {
+			path = joinOutputDir(wd, path)
+		}
+	}
 	dir, file := filepath.Split(path)
 	resolved := filepath.Join(resolveExistingDir(outputFolderName(dir)), file)
 	abs, err := filepath.Abs(resolved)

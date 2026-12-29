@@ -30,6 +30,20 @@ func TestModifyAbsoluteOutputThroughSymlink(t *testing.T) {
 	require.NoError(t, os.Symlink(child, link))
 	in := writeTrackerTorrent(t, realDir, "", nil, nil)
 
+	t.Run("symlinked working directory", func(t *testing.T) {
+		absolute := writeTrackerTorrent(t, child, "", nil, nil)
+		t.Chdir(link)
+		assert.Equal(t, normalizeModifyPath(in), normalizeModifyPath("../in.torrent"))
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: "in"}}
+		results, err := ProcessTorrents([]string{"in.torrent", absolute}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+
 	t.Run("file in a new folder", func(t *testing.T) {
 		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../new/edited"}}
 		_, err := ModifyTorrent(in, opts)
