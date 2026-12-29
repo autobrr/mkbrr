@@ -195,7 +195,10 @@ func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution 
 		return resolution.outputFile
 	}
 
-	if resolution.outputPattern == "" && originalName != "" {
+	if resolution.outputIsDir {
+		opts.OutputPattern = ""
+	}
+	if opts.OutputPattern == "" && originalName != "" {
 		path = originalName + ".torrent"
 	}
 	var tracker string
@@ -203,7 +206,13 @@ func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution 
 		tracker = opts.TrackerURLs[0]
 	}
 	name := cmp.Or(opts.Name, originalName)
-	return preset.GenerateOutputPath(path, resolution.OutputDir.Value, opts.PresetName, resolution.outputPattern, tracker, name, resolution.SkipPrefix.Value)
+	dir := resolution.OutputDir.Value
+	out := preset.GenerateOutputPath(path, dir, opts.PresetName, opts.OutputPattern, tracker, name, resolution.SkipPrefix.Value)
+	if resolution.outputIsDir {
+		// filepath.Join cleans link/.. before the filesystem can follow link.
+		return joinOutputDir(dir, filepath.Base(out))
+	}
+	return out
 }
 
 func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) error {
@@ -404,19 +413,22 @@ func resolveExistingDir(dir string) string {
 			}
 			return resolved
 		}
-		parent := filepath.Dir(cur)
+		parent, name := filepath.Split(cur)
+		parent = outputFolderName(parent)
 		if parent == cur {
 			return dir
 		}
-		tail = append(tail, filepath.Base(cur))
+		tail = append(tail, name)
 		cur = parent
 	}
 }
 
 func normalizeModifyPath(path string) string {
-	abs, err := filepath.Abs(path)
+	dir, file := filepath.Split(path)
+	resolved := filepath.Join(resolveExistingDir(outputFolderName(dir)), file)
+	abs, err := filepath.Abs(resolved)
 	if err != nil {
-		abs = filepath.Clean(path)
+		abs = resolved
 	}
-	return strings.ToLower(pathKey(filepath.Join(resolveExistingDir(filepath.Dir(abs)), filepath.Base(abs))))
+	return strings.ToLower(pathKey(abs))
 }

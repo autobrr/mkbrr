@@ -18,6 +18,48 @@ import (
 	"github.com/autobrr/mkbrr/internal/preset"
 )
 
+func TestModifyAbsoluteOutputThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent segments before following symlinks")
+	}
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	child := filepath.Join(realDir, "child")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(child, link))
+	in := writeTrackerTorrent(t, realDir, "", nil, nil)
+
+	t.Run("file in a new folder", func(t *testing.T) {
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../new/edited"}}
+		_, err := ModifyTorrent(in, opts)
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(realDir, "new", "edited.torrent"))
+		assert.NoDirExists(t, filepath.Join(dir, "new"))
+	})
+
+	t.Run("existing directory", func(t *testing.T) {
+		require.NoError(t, os.Mkdir(filepath.Join(realDir, "out"), 0o755))
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "out"), 0o755))
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../out"}}
+		_, err := ModifyTorrent(in, opts)
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(realDir, "out", "modified_file.txt.torrent"))
+		assert.NoFileExists(t, filepath.Join(dir, "out", "modified_file.txt.torrent"))
+	})
+
+	t.Run("output aliases a later input", func(t *testing.T) {
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../in.torrent"}}
+		results, err := ProcessTorrents([]string{in, in}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+}
+
 func TestModifyTorrent_OutputDirPriority(t *testing.T) {
 	// Setup temporary directories for test
 	tmpDir, err := os.MkdirTemp("", "mkbrr-modify-test")

@@ -71,8 +71,8 @@ func ResolveModify(opts ModifyOptions) (ModifyResolution, error) {
 
 type modifyPlan struct {
 	ModifyResolution
-	outputPattern string
-	outputFile    string
+	outputFile  string
+	outputIsDir bool
 }
 
 func planModify(opts ModifyOptions) (modifyPlan, error) {
@@ -83,7 +83,6 @@ func planModify(opts ModifyOptions) (modifyPlan, error) {
 	plan := modifyPlan{ModifyResolution: resolveModify(opts, p)}
 	output := opts.OutputPattern
 	if opts.OutputDir != "" || !filepath.IsAbs(output) {
-		plan.outputPattern = output
 		return plan, nil
 	}
 
@@ -91,15 +90,17 @@ func planModify(opts ModifyOptions) (modifyPlan, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return modifyPlan{}, fmt.Errorf("could not inspect output: %w", err)
 	}
-	dir := output
-	if !os.IsPathSeparator(output[len(output)-1]) && (err != nil || !info.IsDir()) {
-		dir = filepath.Dir(output)
+	dir, file := filepath.Split(output)
+	if file == "" || err == nil && info.IsDir() {
+		dir = output
+		plan.outputIsDir = true
+	} else {
 		plan.outputFile = output
 		if !strings.HasSuffix(output, ".torrent") {
 			plan.outputFile += ".torrent"
 		}
 	}
-	plan.OutputDir = valueSetting(dir, "")
+	plan.OutputDir = valueSetting(outputFolderName(dir), "")
 	return plan, nil
 }
 
