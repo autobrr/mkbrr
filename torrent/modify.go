@@ -46,7 +46,7 @@ type ModifySettings struct {
 	Entropy        *bool    `json:"entropy" flag:"entropy" preset:"entropy"`            // true writes a new entropy value; false keeps, also over a preset
 	NoEntropy      bool     `json:"noEntropy" flag:"no-entropy"`                        // clears the entropy field
 	OutputDir      string   `json:"outputDir" flag:"output-dir" preset:"output_dir"`    // empty uses the preset output dir
-	OutputPattern  string   `json:"outputPattern" flag:"output"`                        // custom output filename, without extension
+	OutputPattern  string   `json:"outputPattern" flag:"output"`                        // filename without extension, or absolute path when OutputDir is empty
 	SkipPrefix     bool     `json:"skipPrefix" flag:"skip-prefix" preset:"skip_prefix"` // no filename prefix in the output filename
 }
 
@@ -124,24 +124,23 @@ func ModifyTorrent(path string, opts ModifyOptions) (*Result, error) {
 		return result, result.Error
 	}
 
-	presetOpts, err := loadModifyPreset(opts)
+	plan, err := planModify(opts)
 	if err != nil {
 		result.Error = err
 		return result, result.Error
 	}
 
-	return modifyLoadedTorrent(path, mi, opts, resolveModify(opts, presetOpts))
+	return modifyLoadedTorrent(path, mi, opts, plan)
 }
 
 type preparedModify struct {
 	result    *Result
 	mi        *metainfo.MetaInfo
 	outPath   string
-	outputDir string
 	needsSave bool
 }
 
-func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution ModifyResolution) preparedModify {
+func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution modifyPlan) preparedModify {
 	result := &Result{
 		Path: path,
 	}
@@ -179,43 +178,60 @@ func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyO
 		return preparedModify{result: result}
 	}
 
-	metaInfoName := cmp.Or(opts.Name, originalMetaInfoName)
-
-	basePath := path
-	if opts.OutputPattern == "" && originalMetaInfoName != "" {
-		basePath = originalMetaInfoName + ".torrent"
-	}
-
-	outputDir := resolution.OutputDir.Value
-
-	var trackerForOutput string
-	if len(opts.TrackerURLs) > 0 {
-		trackerForOutput = opts.TrackerURLs[0]
-	}
-	outPath := preset.GenerateOutputPath(basePath, outputDir, opts.PresetName, opts.OutputPattern, trackerForOutput, metaInfoName, resolution.SkipPrefix.Value)
-	result.OutputPath = outPath
+	result.OutputPath = modifyOutputPath(path, originalMetaInfoName, opts, resolution)
 
 	return preparedModify{
 		result:    result,
 		mi:        mi,
-		outPath:   outPath,
-		outputDir: outputDir,
+		outPath:   result.OutputPath,
 		needsSave: true,
 	}
 }
 
-func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) error {
-	if p.outputDir != "" {
-		var err error
-		if ensureOutputDir != nil {
-			err = ensureOutputDir(p.outputDir)
-		} else {
-			err = os.MkdirAll(p.outputDir, 0o755)
+func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution modifyPlan) string {
+	if resolution.outputFile != "" {
+		return resolution.outputFile
+	}
+
+	if resolution.outputIsDir {
+		opts.OutputPattern = ""
+	}
+	if opts.OutputPattern == "" && originalName != "" {
+		path = originalName + ".torrent"
+	}
+	var tracker string
+	if len(opts.TrackerURLs) > 0 {
+		tracker = opts.TrackerURLs[0]
+	}
+	name := cmp.Or(opts.Name, originalName)
+	dir := resolution.OutputDir.Value
+	out := preset.GenerateOutputPath(path, dir, opts.PresetName, opts.OutputPattern, tracker, name, resolution.SkipPrefix.Value)
+	if resolution.outputIsDir {
+		// filepath.Join cleans link/.. before the filesystem can follow link.
+		return joinOutputDir(dir, filepath.Base(out))
+	}
+	return out
+}
+
+func makeModifyOutputDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	// A missing prefix before /../ can hide a directory symlink from MkdirAll's initial Stat.
+	if filepath.Separator == '/' {
+		if i := strings.LastIndex(dir, "/../"); i > 0 {
+			if err := makeModifyOutputDir(dir[:i]); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			p.result.Error = fmt.Errorf("could not create output directory: %w", err)
-			return p.result.Error
-		}
+	}
+	return os.MkdirAll(dir, 0o755)
+}
+
+func savePreparedModify(p preparedModify, dirErr error) error {
+	if dirErr != nil {
+		p.result.Error = fmt.Errorf("could not create output directory: %w", dirErr)
+		return p.result.Error
 	}
 
 	if err := writeTorrentOutput(p.outPath, 0o666, true, p.mi.Write); err != nil {
@@ -227,7 +243,7 @@ func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) er
 	return nil
 }
 
-func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution ModifyResolution) (*Result, error) {
+func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions, resolution modifyPlan) (*Result, error) {
 	p := prepareModifyLoadedTorrent(path, mi, opts, resolution)
 	if p.result.Error != nil {
 		return p.result, p.result.Error
@@ -235,7 +251,7 @@ func modifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyOptions,
 	if !p.needsSave {
 		return p.result, nil
 	}
-	if err := savePreparedModify(p, nil); err != nil {
+	if err := savePreparedModify(p, makeModifyOutputDir(resolution.OutputDir.Value)); err != nil {
 		return p.result, err
 	}
 	return p.result, nil
@@ -253,13 +269,15 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		return nil, err
 	}
 
-	presetOpts, err := loadModifyPreset(opts)
+	resolution, err := planModify(opts)
 	if err != nil {
 		return nil, err
 	}
-	resolution := resolveModify(opts, presetOpts)
 
-	modifySequential := func(path string, ensureOutputDir func(string) error) *Result {
+	ensureOutputDir := sync.OnceValue(func() error {
+		return makeModifyOutputDir(resolution.OutputDir.Value)
+	})
+	modifySequential := func(path string) *Result {
 		mi, err := metainfo.LoadFromFile(path)
 		if err != nil {
 			return &Result{
@@ -269,24 +287,13 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		}
 		p := prepareModifyLoadedTorrent(path, mi, opts, resolution)
 		if p.result.Error == nil && p.needsSave {
-			_ = savePreparedModify(p, ensureOutputDir)
+			_ = savePreparedModify(p, ensureOutputDir())
 		}
 		return p.result
 	}
 
 	if len(paths) == 1 {
-		return []*Result{modifySequential(paths[0], nil)}, nil
-	}
-
-	var (
-		mkdirOnce sync.Once
-		mkdirErr  error
-	)
-	ensureOutputDir := func(dir string) error {
-		mkdirOnce.Do(func() {
-			mkdirErr = os.MkdirAll(dir, 0o755)
-		})
-		return mkdirErr
+		return []*Result{modifySequential(paths[0])}, nil
 	}
 
 	results := make([]*Result, len(paths))
@@ -327,10 +334,19 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		}
 		wg.Wait()
 
+		// A newly created parent can expose a symlink that aliases a later input.
+		var dirErr error
+		for _, p := range prepared {
+			if p.needsSave {
+				dirErr = ensureOutputDir()
+				break
+			}
+		}
+
 		// Fall back to sequential execution for this batch when an earlier output overwrites a later input path.
 		lastInputIndex := make(map[string]int, len(batchPaths))
 		for i, path := range batchPaths {
-			lastInputIndex[normalizeModifyPath(path)] = i
+			indexModifyInput(lastInputIndex, path, i)
 		}
 		overlapsLaterInput := false
 		for i, p := range prepared {
@@ -344,7 +360,7 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 		}
 		if overlapsLaterInput {
 			for i, path := range batchPaths {
-				results[batchStart+i] = modifySequential(path, ensureOutputDir)
+				results[batchStart+i] = modifySequential(path)
 			}
 			continue
 		}
@@ -381,7 +397,7 @@ func ProcessTorrents(paths []string, opts ModifyOptions) ([]*Result, error) {
 						return
 					}
 					for i := range writeGroups[idx] {
-						_ = savePreparedModify(writeGroups[idx][i], ensureOutputDir)
+						_ = savePreparedModify(writeGroups[idx][i], dirErr)
 						writeGroups[idx][i].mi = nil
 					}
 				}
@@ -403,19 +419,64 @@ func resolveExistingDir(dir string) string {
 			}
 			return resolved
 		}
-		parent := filepath.Dir(cur)
+		parent, name := filepath.Split(cur)
+		parent = outputFolderName(parent)
 		if parent == cur {
 			return dir
 		}
-		tail = append(tail, filepath.Base(cur))
+		tail = append(tail, name)
 		cur = parent
 	}
 }
 
-func normalizeModifyPath(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		abs = filepath.Clean(path)
+func absoluteModifyPath(path string) string {
+	// Windows removes link/.. before resolving symlinks. Unix follows link first.
+	if filepath.Separator == '\\' {
+		if abs, err := filepath.Abs(path); err == nil {
+			return abs
+		}
+		return filepath.Clean(path)
 	}
-	return strings.ToLower(pathKey(filepath.Join(resolveExistingDir(filepath.Dir(abs)), filepath.Base(abs))))
+	if !filepath.IsAbs(path) {
+		if wd, err := os.Getwd(); err == nil {
+			return joinOutputDir(wd, path)
+		}
+	}
+	return path
+}
+
+func indexModifyInput(last map[string]int, path string, index int) {
+	// A read follows file symlinks. A write can replace any link in the chain or its target.
+	seen := make(map[string]bool)
+	for {
+		resolved := resolveModifyPath(path)
+		last[strings.ToLower(pathKey(resolved))] = index
+		target, err := os.Readlink(path)
+		if err != nil || seen[resolved] {
+			return
+		}
+		seen[resolved] = true
+		path = modifyLinkTarget(resolved, target)
+	}
+}
+
+func modifyLinkTarget(link, target string) string {
+	if filepath.VolumeName(target) != "" {
+		return target
+	}
+	// A rooted Windows target without a drive uses the link's volume.
+	if len(target) > 0 && os.IsPathSeparator(target[0]) {
+		return filepath.VolumeName(link) + target
+	}
+	dir, _ := filepath.Split(link)
+	return dir + target
+}
+
+func resolveModifyPath(path string) string {
+	dir, file := filepath.Split(absoluteModifyPath(path))
+	return filepath.Join(resolveExistingDir(outputFolderName(dir)), file)
+}
+
+func normalizeModifyPath(path string) string {
+	return strings.ToLower(pathKey(resolveModifyPath(path)))
 }

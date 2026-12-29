@@ -92,6 +92,11 @@ In mkbrr v1.27.0 and earlier, `modify` exited with code 0 when a file failed, an
   </Tab>
 
   <Tab title="Advanced Usage">
+    Save one modified torrent to an absolute path.
+    ```bash
+    mkbrr modify my.torrent --comment "Updated" -o "$PWD/exports/edited.torrent"
+    ```
+
     Add a source tag and save to a specific directory:
     ```bash
     mkbrr modify /downloads/*.torrent --source "MySource" --output-dir /modified-torrents/

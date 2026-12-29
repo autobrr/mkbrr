@@ -18,6 +18,86 @@ import (
 	"github.com/autobrr/mkbrr/internal/preset"
 )
 
+func TestModifyAbsoluteOutputThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent segments before following symlinks")
+	}
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	child := filepath.Join(realDir, "child")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(child, link))
+	in := writeTrackerTorrent(t, realDir, "", nil, nil)
+
+	t.Run("symlinked working directory", func(t *testing.T) {
+		absolute := writeTrackerTorrent(t, child, "", nil, nil)
+		t.Chdir(link)
+		assert.Equal(t, normalizeModifyPath(in), normalizeModifyPath("../in.torrent"))
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: "in"}}
+		results, err := ProcessTorrents([]string{"in.torrent", absolute}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+
+	t.Run("file in a new folder", func(t *testing.T) {
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../new/edited"}}
+		_, err := ModifyTorrent(in, opts)
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(realDir, "new", "edited.torrent"))
+		assert.NoDirExists(t, filepath.Join(dir, "new"))
+	})
+
+	t.Run("missing parent before a directory symlink", func(t *testing.T) {
+		out := dir + "/missing/../link/../nested/edited"
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: out}}
+		_, err := ModifyTorrent(in, opts)
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(realDir, "nested", "edited.torrent"))
+		assert.NoDirExists(t, filepath.Join(dir, "nested"))
+	})
+
+	t.Run("missing parent before an alias of a later input", func(t *testing.T) {
+		laterDir := filepath.Join(realDir, "later")
+		require.NoError(t, os.Mkdir(laterDir, 0o755))
+		later := writeTrackerTorrent(t, laterDir, "", nil, nil)
+		out := dir + "/absent/../link/../later/in.torrent"
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: out}}
+		results, err := ProcessTorrents([]string{in, later}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+
+	t.Run("existing directory", func(t *testing.T) {
+		require.NoError(t, os.Mkdir(filepath.Join(realDir, "out"), 0o755))
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "out"), 0o755))
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../out"}}
+		_, err := ModifyTorrent(in, opts)
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(realDir, "out", "modified_file.txt.torrent"))
+		assert.NoFileExists(t, filepath.Join(dir, "out", "modified_file.txt.torrent"))
+	})
+
+	t.Run("output aliases a later input", func(t *testing.T) {
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: link + "/../in.torrent"}}
+		results, err := ProcessTorrents([]string{in, in}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+}
+
 func TestModifyTorrent_OutputDirPriority(t *testing.T) {
 	// Setup temporary directories for test
 	tmpDir, err := os.MkdirTemp("", "mkbrr-modify-test")
@@ -1373,6 +1453,60 @@ presets:
 			Version:    "test",
 		})
 		require.Error(t, err)
+	})
+
+	t.Run("output replaces the target of a later file symlink", func(t *testing.T) {
+		first, later := makeTorrent("before"), makeTorrent("target")
+		alias := filepath.Join(inDir, "alias.torrent")
+		if err := os.Symlink(filepath.Base(later), alias); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create file symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputPattern: later}}
+		results, err := ProcessTorrents([]string{first, alias}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+
+		got, err := LoadFromFile(later)
+		require.NoError(t, err)
+		info, err := got.UnmarshalInfo()
+		require.NoError(t, err)
+		assert.Equal(t, "before", info.Name)
+	})
+
+	t.Run("output aliases a later input through a symlink and parent segment", func(t *testing.T) {
+		first, later := makeTorrent("first"), makeTorrent("later")
+		// Windows removes link/.. before following link. Unix follows link first.
+		linkDir, targetDir := dir, inDir
+		if runtime.GOOS == "windows" {
+			linkDir, targetDir = inDir, dir
+		}
+		child := filepath.Join(targetDir, "child")
+		require.NoError(t, os.Mkdir(child, 0o755))
+		link := filepath.Join(linkDir, "link")
+		if err := os.Symlink(child, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create directory symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+
+		alias := link + "/../" + filepath.Base(later)
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputDir: inDir, OutputPattern: "later"}}
+		results, err := ProcessTorrents([]string{first, alias}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
 	})
 
 	t.Run("preserves input order across symlinked directory aliases", func(t *testing.T) {
