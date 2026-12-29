@@ -46,7 +46,7 @@ type ModifySettings struct {
 	Entropy        *bool    `json:"entropy" flag:"entropy" preset:"entropy"`            // true writes a new entropy value; false keeps, also over a preset
 	NoEntropy      bool     `json:"noEntropy" flag:"no-entropy"`                        // clears the entropy field
 	OutputDir      string   `json:"outputDir" flag:"output-dir" preset:"output_dir"`    // empty uses the preset output dir
-	OutputPattern  string   `json:"outputPattern" flag:"output"`                        // custom output filename, without extension
+	OutputPattern  string   `json:"outputPattern" flag:"output"`                        // filename without extension, or absolute path when OutputDir is empty
 	SkipPrefix     bool     `json:"skipPrefix" flag:"skip-prefix" preset:"skip_prefix"` // no filename prefix in the output filename
 }
 
@@ -179,20 +179,7 @@ func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyO
 		return preparedModify{result: result}
 	}
 
-	metaInfoName := cmp.Or(opts.Name, originalMetaInfoName)
-
-	basePath := path
-	if opts.OutputPattern == "" && originalMetaInfoName != "" {
-		basePath = originalMetaInfoName + ".torrent"
-	}
-
-	outputDir := resolution.OutputDir.Value
-
-	var trackerForOutput string
-	if len(opts.TrackerURLs) > 0 {
-		trackerForOutput = opts.TrackerURLs[0]
-	}
-	outPath := preset.GenerateOutputPath(basePath, outputDir, opts.PresetName, opts.OutputPattern, trackerForOutput, metaInfoName, resolution.SkipPrefix.Value)
+	outPath, outputDir := modifyOutputPath(path, originalMetaInfoName, opts, resolution)
 	result.OutputPath = outPath
 
 	return preparedModify{
@@ -202,6 +189,31 @@ func prepareModifyLoadedTorrent(path string, mi *metainfo.MetaInfo, opts ModifyO
 		outputDir: outputDir,
 		needsSave: true,
 	}
+}
+
+func modifyOutputPath(path, originalName string, opts ModifyOptions, resolution ModifyResolution) (string, string) {
+	dir := resolution.OutputDir.Value
+	output := opts.OutputPattern
+	if opts.OutputDir == "" && filepath.IsAbs(output) {
+		parent, file := filepath.Split(output)
+		if info, err := os.Stat(output); file != "" && (err != nil || !info.IsDir()) {
+			if !strings.HasSuffix(output, ".torrent") {
+				output += ".torrent"
+			}
+			return output, parent
+		}
+		dir, output = output, ""
+	}
+
+	if output == "" && originalName != "" {
+		path = originalName + ".torrent"
+	}
+	var tracker string
+	if len(opts.TrackerURLs) > 0 {
+		tracker = opts.TrackerURLs[0]
+	}
+	name := cmp.Or(opts.Name, originalName)
+	return preset.GenerateOutputPath(path, dir, opts.PresetName, output, tracker, name, resolution.SkipPrefix.Value), dir
 }
 
 func savePreparedModify(p preparedModify, ensureOutputDir func(string) error) error {

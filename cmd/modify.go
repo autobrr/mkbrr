@@ -49,7 +49,7 @@ var modifyCmd = &cobra.Command{
 	Long: `Modify existing torrent files using a preset or flags.
 This allows batch modification of torrent files with new tracker URLs, source tags, etc.
 Original files are preserved and new files are created with the tracker domain (without TLD) as prefix, e.g. "example_filename.torrent".
-A custom output filename can also be specified via --output.
+Use --output for a custom filename or an absolute path.
 
 Note: All unnecessary metadata will be stripped.`,
 	Args:                  cobra.MinimumNArgs(1),
@@ -64,7 +64,7 @@ func init() {
 	modifyCmd.Flags().StringVar(&modifyOpts.PresetFile, "preset-file", "", "preset config file (default: ~/.config/mkbrr/presets.yaml)")
 	modifyCmd.Flags().StringVar(&modifyOpts.Name, "name", "", "set the torrent's internal name")
 	modifyCmd.Flags().StringVar(&modifyOpts.OutputDir, "output-dir", "", "output directory for modified files")
-	modifyCmd.Flags().StringVarP(&modifyOpts.Output, "output", "o", "", "custom output filename (without extension)")
+	modifyCmd.Flags().StringVarP(&modifyOpts.Output, "output", "o", "", "custom filename without extension, or an absolute file or directory path without --output-dir")
 	modifyCmd.Flags().BoolVarP(&modifyOpts.NoDate, "no-date", "d", false, "remove creation date")
 	modifyCmd.Flags().BoolVarP(&modifyOpts.NoCreator, "no-creator", "", false, "remove creator")
 	modifyCmd.Flags().StringArrayVarP(&modifyOpts.Trackers, "tracker", "t", nil, "replace all trackers with these URLs (can be specified multiple times)")

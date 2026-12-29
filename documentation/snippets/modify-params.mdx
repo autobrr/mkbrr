@@ -44,7 +44,9 @@ import CommonEntropy from '/snippets/common-entropy.mdx';
 </ParamField>
 
 <ParamField query="--output, -o" type="string">
-  Custom output filename (without extension).
+  Set a filename without the extension. If you omit `--output-dir`, you can also give an absolute path. It overrides the preset `output_dir`.
+
+  For a file, mkbrr adds `.torrent` if the path does not already end in `.torrent`. For an existing folder or a path that ends in a directory separator, mkbrr uses the usual filename in that folder. It creates missing folders.
 </ParamField>
 
 <Warning>
