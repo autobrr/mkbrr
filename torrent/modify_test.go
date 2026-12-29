@@ -1431,6 +1431,34 @@ presets:
 		require.Error(t, err)
 	})
 
+	t.Run("output aliases a later input through a symlink and parent segment", func(t *testing.T) {
+		first, later := makeTorrent("first"), makeTorrent("later")
+		// Windows removes link/.. before following link. Unix follows link first.
+		linkDir, targetDir := dir, inDir
+		if runtime.GOOS == "windows" {
+			linkDir, targetDir = inDir, dir
+		}
+		child := filepath.Join(targetDir, "child")
+		require.NoError(t, os.Mkdir(child, 0o755))
+		link := filepath.Join(linkDir, "link")
+		if err := os.Symlink(child, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create directory symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+
+		alias := link + "/../" + filepath.Base(later)
+		opts := ModifyOptions{ModifySettings: ModifySettings{Comment: new("changed"), OutputDir: inDir, OutputPattern: "later"}}
+		results, err := ProcessTorrents([]string{first, alias}, opts)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Error)
+		require.NoError(t, results[1].Error)
+		assert.True(t, results[0].WasModified)
+		assert.False(t, results[1].WasModified)
+	})
+
 	t.Run("preserves input order across symlinked directory aliases", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("skipping symlink test on Windows")

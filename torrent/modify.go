@@ -423,18 +423,24 @@ func resolveExistingDir(dir string) string {
 	}
 }
 
-func normalizeModifyPath(path string) string {
-	// Resolve a symlinked PWD with the path, before filepath.Abs can clean link/.. on Unix.
-	if filepath.Separator == '/' && !filepath.IsAbs(path) {
+func absoluteModifyPath(path string) string {
+	// Windows removes link/.. before resolving symlinks. Unix follows link first.
+	if filepath.Separator == '\\' {
+		if abs, err := filepath.Abs(path); err == nil {
+			return abs
+		}
+		return filepath.Clean(path)
+	}
+	if !filepath.IsAbs(path) {
 		if wd, err := os.Getwd(); err == nil {
-			path = joinOutputDir(wd, path)
+			return joinOutputDir(wd, path)
 		}
 	}
-	dir, file := filepath.Split(path)
+	return path
+}
+
+func normalizeModifyPath(path string) string {
+	dir, file := filepath.Split(absoluteModifyPath(path))
 	resolved := filepath.Join(resolveExistingDir(outputFolderName(dir)), file)
-	abs, err := filepath.Abs(resolved)
-	if err != nil {
-		abs = resolved
-	}
-	return strings.ToLower(pathKey(abs))
+	return strings.ToLower(pathKey(resolved))
 }
